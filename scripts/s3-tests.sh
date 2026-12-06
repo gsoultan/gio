@@ -11,7 +11,7 @@ set -euo pipefail
 
 S3_TESTS_REF="${S3_TESTS_REF:-5b3987116eca0b4b8fa57d6b10f3db57bab196b6}"
 PORT="${PORT:-9124}"
-MIN_PASSED="${MIN_PASSED:-200}"
+MIN_PASSED="${MIN_PASSED:-310}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="${WORK:-$(mktemp -d)}"
 report="$root/s3-tests-report.txt"
@@ -87,14 +87,13 @@ EOF
 
 rm -rf "$work/data"
 GIO_ACCESS_KEY=s3testmain00000 GIO_SECRET_KEY=s3testmainsecret0000000000000000 \
-  "$work/gio" server --data "$work/data" --addr "127.0.0.1:$PORT" --users "$work/users.json" > "$work/gio.log" 2>&1 &
+  "$work/gio" server --data "$work/data" --addr "127.0.0.1:$PORT" --users "$work/users.json" --console-addr "" --insecure-ssec > "$work/gio.log" 2>&1 &
 gio_pid=$!
 trap 'kill $gio_pid 2>/dev/null || true' EXIT
 sleep 1
 
 # Not implemented yet; see the roadmap. Remove a marker when its feature lands.
-excluded="versioning or lifecycle or lifecycle_expiration or lifecycle_transition or object_lock \
-or bucket_policy or encryption or sse_s3 or bucket_encryption or s3website or s3select \
+excluded="lifecycle_expiration or lifecycle_transition or object_lock or s3website or s3select \
 or bucket_logging or bucket_logging_cleanup or storage_class or cloud_transition or cloud_restore \
 or appendobject or fails_on_aws or iam_account or iam_user or iam_role or iam_tenant or user_policy \
 or role_policy or group or group_policy or object_ownership or auth_aws2 or sns or s3control \

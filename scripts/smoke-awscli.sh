@@ -62,4 +62,67 @@ step "remove everything"
 aws s3 rm --only-show-errors "s3://$bucket" --recursive
 aws s3 rb "s3://$bucket"
 
+# ---- phase 2: versioning, encryption, bucket policies, lifecycle ----
+
+vbucket="smoke-v-$(date +%s)-$RANDOM"
+step "versioning on $vbucket"
+aws s3 mb "s3://$vbucket"
+aws s3api put-bucket-versioning --bucket "$vbucket" --versioning-configuration Status=Enabled
+aws s3api get-bucket-versioning --bucket "$vbucket" | grep -q Enabled
+echo "first" > "$work/v1.txt"
+echo "second" > "$work/v2.txt"
+v1="$(aws s3api put-object --bucket "$vbucket" --key doc.txt --body "$work/v1.txt" --query VersionId --output text)"
+aws s3api put-object --bucket "$vbucket" --key doc.txt --body "$work/v2.txt" > /dev/null
+test "$(aws s3api list-object-versions --bucket "$vbucket" --prefix doc.txt --query 'length(Versions)')" -eq 2
+aws s3api get-object --bucket "$vbucket" --key doc.txt --version-id "$v1" "$work/v1.out" > /dev/null
+cmp "$work/v1.txt" "$work/v1.out"
+aws s3 rm --only-show-errors "s3://$vbucket/doc.txt"
+if aws s3api head-object --bucket "$vbucket" --key doc.txt > /dev/null 2>&1; then
+  echo "deleted key still visible" >&2; exit 1
+fi
+test "$(aws s3api list-object-versions --bucket "$vbucket" --query 'length(DeleteMarkers)')" -eq 1
+
+step "server-side encryption"
+aws s3 cp --only-show-errors --sse AES256 "$work/small.txt" "s3://$vbucket/sse.txt"
+aws s3api head-object --bucket "$vbucket" --key sse.txt --query ServerSideEncryption --output text | grep -q AES256
+aws s3api put-bucket-encryption --bucket "$vbucket" --server-side-encryption-configuration \
+  '{"Rules":[{"ApplyServerSideEncryptionByDefault":{"SSEAlgorithm":"AES256"}}]}'
+aws s3api get-bucket-encryption --bucket "$vbucket" | grep -q AES256
+aws s3 cp --only-show-errors "$work/big.bin" "s3://$vbucket/big-encrypted.bin"
+aws s3api head-object --bucket "$vbucket" --key big-encrypted.bin --query ServerSideEncryption --output text | grep -q AES256
+aws s3 cp --only-show-errors "s3://$vbucket/big-encrypted.bin" "$work/big-enc.out"
+cmp "$work/big.bin" "$work/big-enc.out"
+
+step "bucket policy with anonymous read"
+echo "public page" > "$work/index.html"
+aws s3 cp --only-show-errors "$work/index.html" "s3://$vbucket/public/index.html"
+code="$(curl -s -o /dev/null -w '%{http_code}' "$GIO_ENDPOINT/$vbucket/public/index.html")"
+test "$code" = 403
+aws s3api put-bucket-policy --bucket "$vbucket" --policy "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Principal\":\"*\",\"Action\":\"s3:GetObject\",\"Resource\":\"arn:aws:s3:::$vbucket/public/*\"}]}"
+aws s3api get-bucket-policy --bucket "$vbucket" --query Policy --output text | grep -q 'public/\*'
+curl -fsS "$GIO_ENDPOINT/$vbucket/public/index.html" | cmp - "$work/index.html"
+code="$(curl -s -o /dev/null -w '%{http_code}' "$GIO_ENDPOINT/$vbucket/sse.txt")"
+test "$code" = 403
+aws s3api delete-bucket-policy --bucket "$vbucket"
+
+step "lifecycle configuration"
+aws s3api put-bucket-lifecycle-configuration --bucket "$vbucket" --lifecycle-configuration \
+  '{"Rules":[{"ID":"tmp","Status":"Enabled","Filter":{"Prefix":"tmp/"},"Expiration":{"Days":7}},
+             {"ID":"versions","Status":"Enabled","Filter":{"Prefix":""},"NoncurrentVersionExpiration":{"NoncurrentDays":30},
+              "AbortIncompleteMultipartUpload":{"DaysAfterInitiation":2}}]}'
+test "$(aws s3api get-bucket-lifecycle-configuration --bucket "$vbucket" --query 'length(Rules)')" -eq 2
+aws s3api put-object --bucket "$vbucket" --key tmp/scratch.txt --body "$work/small.txt" > /dev/null
+aws s3api head-object --bucket "$vbucket" --key tmp/scratch.txt --query Expiration --output text | grep -q 'rule-id="tmp"'
+aws s3api delete-bucket-lifecycle --bucket "$vbucket"
+
+step "empty and remove the versioned bucket"
+for kind in Versions DeleteMarkers; do
+  aws s3api list-object-versions --bucket "$vbucket" --output json \
+    --query "{Objects: $kind[].{Key: Key, VersionId: VersionId}}" > "$work/del.json"
+  if grep -q VersionId "$work/del.json"; then
+    aws s3api delete-objects --bucket "$vbucket" --delete "file://$work/del.json" > /dev/null
+  fi
+done
+aws s3 rb "s3://$vbucket"
+
 printf '\nall aws CLI smoke checks passed\n'
