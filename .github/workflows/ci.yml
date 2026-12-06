@@ -1,0 +1,70 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: vet
+        run: go vet ./...
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: unit and SDK tests
+        run: go test -race -count=1 ./...
+
+  awscli-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: build
+        run: go build -o gio ./cmd/gio
+      - name: start gio
+        env:
+          GIO_ACCESS_KEY: ciaccesskey
+          GIO_SECRET_KEY: cisecretkey12345
+        run: |
+          ./gio server --data "$RUNNER_TEMP/gio" --addr 127.0.0.1:9000 > "$RUNNER_TEMP/gio.log" 2>&1 &
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:9000/ && break; sleep 1; done
+      - name: aws CLI smoke test
+        env:
+          GIO_ENDPOINT: http://127.0.0.1:9000
+          AWS_ACCESS_KEY_ID: ciaccesskey
+          AWS_SECRET_ACCESS_KEY: cisecretkey12345
+        run: scripts/smoke-awscli.sh
+      - name: server log
+        if: failure()
+        run: cat "$RUNNER_TEMP/gio.log"
+
+  s3-tests:
+    # Ceph's S3 conformance suite. Fails only if the pass count drops
+    # below MIN_PASSED in scripts/s3-tests.sh.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: run s3-tests
+        run: scripts/s3-tests.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: s3-tests-report
+          path: s3-tests-report.txt

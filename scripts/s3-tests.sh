@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Run Ceph's S3 conformance suite (https://github.com/ceph/s3-tests) against
+# a freshly built gio server, and write a summary to s3-tests-report.txt.
+#
+# Features gio does not implement yet are excluded by pytest marker. Many
+# remaining tests still touch unimplemented features (ACLs, versioning,
+# POST uploads, CORS), so the script does not require every test to pass.
+# It fails only when fewer than MIN_PASSED tests pass, which catches
+# regressions. Raise MIN_PASSED as features land.
+set -euo pipefail
+
+S3_TESTS_REF="${S3_TESTS_REF:-5b3987116eca0b4b8fa57d6b10f3db57bab196b6}"
+PORT="${PORT:-9124}"
+MIN_PASSED="${MIN_PASSED:-200}"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+work="${WORK:-$(mktemp -d)}"
+report="$root/s3-tests-report.txt"
+
+go build -o "$work/gio" "$root/cmd/gio"
+
+if [ ! -d "$work/s3-tests" ]; then
+  git clone -q https://github.com/ceph/s3-tests.git "$work/s3-tests"
+  git -C "$work/s3-tests" checkout -q "$S3_TESTS_REF"
+fi
+python3 -m venv "$work/venv"
+"$work/venv/bin/pip" install -q -r "$work/s3-tests/requirements.txt"
+
+cat > "$work/users.json" <<'EOF'
+[{"AccessKey": "s3testalt000000", "SecretKey": "s3testaltsecret000000000000000000"},
+ {"AccessKey": "s3testtenant0000", "SecretKey": "s3testtenantsecret00000000000000"}]
+EOF
+
+cat > "$work/s3tests.conf" <<EOF
+[DEFAULT]
+host = 127.0.0.1
+port = $PORT
+is_secure = False
+ssl_verify = False
+
+[fixtures]
+bucket prefix = gio-{random}-
+iam name prefix = s3-tests-
+iam path prefix = /s3-tests/
+
+[s3 main]
+display_name = s3testmain00000
+user_id = s3testmain00000
+email = main@example.com
+api_name = default
+access_key = s3testmain00000
+secret_key = s3testmainsecret0000000000000000
+
+[s3 alt]
+display_name = s3testalt000000
+user_id = s3testalt000000
+email = alt@example.com
+access_key = s3testalt000000
+secret_key = s3testaltsecret000000000000000000
+
+[s3 tenant]
+display_name = s3testtenant0000
+user_id = s3testtenant0000
+email = tenant@example.com
+access_key = s3testtenant0000
+secret_key = s3testtenantsecret00000000000000
+tenant = testx
+
+[iam]
+email = s3@example.com
+user_id = s3testiam0000000
+access_key = s3testiam0000000
+secret_key = s3testiamsecret000000000000000000
+display_name = iam
+
+[iam root]
+access_key = AAAAAAAAAAAAAAAAAAaa
+secret_key = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+user_id = RGW11111111111111111
+email = account1@ceph.com
+
+[iam alt root]
+access_key = BBBBBBBBBBBBBBBBBBbb
+secret_key = bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+user_id = RGW22222222222222222
+email = account2@ceph.com
+EOF
+
+rm -rf "$work/data"
+GIO_ACCESS_KEY=s3testmain00000 GIO_SECRET_KEY=s3testmainsecret0000000000000000 \
+  "$work/gio" server --data "$work/data" --addr "127.0.0.1:$PORT" --users "$work/users.json" > "$work/gio.log" 2>&1 &
+gio_pid=$!
+trap 'kill $gio_pid 2>/dev/null || true' EXIT
+sleep 1
+
+# Not implemented yet; see the roadmap. Remove a marker when its feature lands.
+excluded="versioning or lifecycle or lifecycle_expiration or lifecycle_transition or object_lock \
+or bucket_policy or encryption or sse_s3 or bucket_encryption or s3website or s3select \
+or bucket_logging or bucket_logging_cleanup or storage_class or cloud_transition or cloud_restore \
+or appendobject or fails_on_aws or iam_account or iam_user or iam_role or iam_tenant or user_policy \
+or role_policy or group or group_policy or object_ownership or auth_aws2 or sns or s3control \
+or webidentity_test or abac_test"
+
+cd "$work/s3-tests"
+S3TEST_CONF="$work/s3tests.conf" "$work/venv/bin/python" -m pytest s3tests/functional/test_s3.py \
+  -q -p no:cacheprovider -m "not ($excluded)" -rfE --tb=line > "$report" 2>&1 || true
+summary="$(tail -1 "$report")"
+echo "$summary"
+passed="$(grep -oE '[0-9]+ passed' <<<"$summary" | grep -oE '[0-9]+' || echo 0)"
+if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  printf '### Ceph s3-tests\n\n%s\n\nMinimum passing: %s\n' "$summary" "$MIN_PASSED" >> "$GITHUB_STEP_SUMMARY"
+fi
+if [ "$passed" -lt "$MIN_PASSED" ]; then
+  echo "s3-tests: $passed passed, below the minimum of $MIN_PASSED" >&2
+  exit 1
+fi
