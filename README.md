@@ -78,7 +78,7 @@ scripts/smoke-awscli.sh             # aws CLI against a running server (see the 
 scripts/s3-tests.sh                 # Ceph s3-tests conformance suite, writes s3-tests-report.txt
 ```
 
-CI runs all three on every pull request. The s3-tests job reports results without failing the build.
+CI runs all three on every pull request. The s3-tests job fails if fewer than 200 tests pass, so regressions show up while unimplemented features are still expected to fail.
 
 ## Known limits in phase 1
 
