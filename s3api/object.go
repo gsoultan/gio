@@ -1,0 +1,674 @@
+package s3api
+
+import (
+	"context"
+	"encoding/xml"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gsoultan/gio/engine"
+	"github.com/gsoultan/gio/meta"
+	"github.com/gsoultan/gio/s3err"
+)
+
+// Standard headers stored with an object and returned on GET and HEAD.
+var storedHeaders = []string{"Content-Type", "Content-Encoding", "Content-Disposition", "Content-Language", "Cache-Control", "Expires"}
+
+// objectHeaders collects the stored headers, user metadata and tags from
+// a PUT, CopyObject (with REPLACE) or CreateMultipartUpload request.
+func objectHeaders(h http.Header) (headers, userMeta map[string]string, err error) {
+	headers = map[string]string{}
+	for _, k := range storedHeaders {
+		v := h.Get(k)
+		if k == "Content-Encoding" {
+			// aws-chunked is a transfer detail, not part of the object.
+			var keep []string
+			for _, e := range strings.Split(v, ",") {
+				if e = strings.TrimSpace(e); e != "" && e != "aws-chunked" {
+					keep = append(keep, e)
+				}
+			}
+			v = strings.Join(keep, ", ")
+		}
+		if v != "" {
+			headers[k] = v
+		}
+	}
+	if headers["Content-Type"] == "" {
+		headers["Content-Type"] = "binary/octet-stream"
+	}
+	userMeta = map[string]string{}
+	size := 0
+	for k, vs := range h {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-amz-meta-") {
+			name := strings.TrimPrefix(lk, "x-amz-meta-")
+			val := strings.Join(vs, ",")
+			userMeta[name] = val
+			size += len(name) + len(val)
+		}
+	}
+	if size > 2048 {
+		return nil, nil, &s3err.Error{Code: "MetadataTooLarge", Status: http.StatusBadRequest, Message: "Your metadata headers exceed the maximum allowed metadata size."}
+	}
+	if h.Get("X-Amz-Server-Side-Encryption") != "" || h.Get("X-Amz-Server-Side-Encryption-Customer-Algorithm") != "" {
+		return nil, nil, s3err.NotImplemented.WithMessage("Server-side encryption is not implemented yet.")
+	}
+	return headers, userMeta, nil
+}
+
+func parseTagging(raw string) (map[string]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	q, err := url.ParseQuery(raw)
+	if err != nil {
+		return nil, s3err.InvalidTag
+	}
+	tags := map[string]string{}
+	for k, vs := range q {
+		tags[k] = vs[0]
+	}
+	return tags, validateTags(tags)
+}
+
+func validateTags(tags map[string]string) error {
+	if len(tags) > 10 {
+		return s3err.InvalidTag.WithMessage("Object tags cannot be greater than 10")
+	}
+	for k, v := range tags {
+		if k == "" || len(k) > 128 || len(v) > 256 {
+			return s3err.InvalidTag
+		}
+	}
+	return nil
+}
+
+// storeBlob writes r to a new engine blob.
+func (s *Server) storeBlob(ctx context.Context, r io.Reader) (engine.BlobID, engine.BlobInfo, error) {
+	id := engine.NewBlobID()
+	info, err := s.Engine.Put(ctx, id, r)
+	if err != nil {
+		s.Engine.Delete(context.WithoutCancel(ctx), id)
+		return id, info, err
+	}
+	return id, info, nil
+}
+
+// freeBlobs deletes blobs that no metadata record points at any more.
+// Failures leave orphans for a future garbage-collection sweep.
+func (s *Server) freeBlobs(ids ...engine.BlobID) {
+	ctx := context.Background()
+	for _, id := range ids {
+		if err := s.Engine.Delete(ctx, id); err != nil {
+			s.log().Warn("orphaned blob", "blob", id, "err", err)
+		}
+	}
+}
+
+// writePreconditions enforces If-None-Match: * and If-Match on writes,
+// atomically inside the metadata transaction.
+func writePreconditions(h http.Header) (meta.Precondition, error) {
+	inm, im := h.Get("If-None-Match"), h.Get("If-Match")
+	if inm != "" && strings.TrimSpace(inm) != "*" {
+		return nil, s3err.NotImplemented.WithMessage("If-None-Match on writes only supports \"*\".")
+	}
+	if inm == "" && im == "" {
+		return nil, nil
+	}
+	return func(cur *meta.Object) error {
+		if inm != "" && cur != nil {
+			return s3err.PreconditionFailed
+		}
+		if im != "" {
+			if cur == nil {
+				return s3err.NoSuchKey
+			}
+			if !etagMatches(im, cur.ETag) {
+				return s3err.PreconditionFailed
+			}
+		}
+		return nil
+	}, nil
+}
+
+func etagMatches(header, etag string) bool {
+	for _, e := range strings.Split(header, ",") {
+		e = unquoteETag(e)
+		if e == "*" || e == etag {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) putObject(w http.ResponseWriter, req *request) error {
+	if _, err := s.bucketFor(req, req.bucket); err != nil {
+		return err
+	}
+	length, err := contentLength(req)
+	if err != nil {
+		return err
+	}
+	if length > MaxPutSize {
+		return s3err.EntityTooLarge
+	}
+	headers, userMeta, err := objectHeaders(req.Header)
+	if err != nil {
+		return err
+	}
+	tags, err := parseTagging(req.Header.Get("X-Amz-Tagging"))
+	if err != nil {
+		return err
+	}
+	cond, err := writePreconditions(req.Header)
+	if err != nil {
+		return err
+	}
+	body, err := bodyReader(req, length)
+	if err != nil {
+		return err
+	}
+	id, info, err := s.storeBlob(req.Context(), body)
+	if err != nil {
+		return err
+	}
+	etag := engine.MD5Hex(info.MD5)
+	obj := meta.Object{
+		Bucket: req.bucket, Key: req.key, Size: info.Size, ETag: etag,
+		Modified: s.now(), Owner: req.auth.Creds.Owner,
+		Headers: headers, UserMeta: userMeta, Tags: tags,
+		Segments: []meta.Segment{{Blob: id, Size: info.Size}},
+	}
+	replaced, err := s.Meta.PutObject(obj, cond)
+	if err != nil {
+		s.freeBlobs(id)
+		return err
+	}
+	s.freeBlobs(replaced.Blobs()...)
+	checksumHeaders(w, req)
+	w.Header().Set("ETag", quoteETag(etag))
+	w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+// objectReader streams bytes [start, end] of an object across its segments.
+func (s *Server) objectReader(ctx context.Context, o meta.Object, start, end int64) io.ReadCloser {
+	pr, pw := io.Pipe()
+	go func() {
+		var off int64
+		for _, seg := range o.Segments {
+			segStart, segEnd := off, off+seg.Size-1
+			off += seg.Size
+			if segEnd < start || segStart > end {
+				continue
+			}
+			from := max(start, segStart) - segStart
+			to := min(end, segEnd) - segStart
+			rc, err := s.Engine.Get(ctx, seg.Blob, from, to-from+1)
+			if err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+			_, err = io.Copy(pw, rc)
+			rc.Close()
+			if err != nil {
+				pw.CloseWithError(err)
+				return
+			}
+		}
+		pw.Close()
+	}()
+	return pr
+}
+
+// parseRange parses a single "bytes=" range. ok is false when the header
+// should be ignored (absent or multi-range), err when it is unsatisfiable.
+func parseRange(h string, size int64) (start, end int64, ok bool, err error) {
+	if h == "" || !strings.HasPrefix(h, "bytes=") || strings.Contains(h, ",") {
+		return 0, 0, false, nil
+	}
+	a, b, found := strings.Cut(strings.TrimPrefix(h, "bytes="), "-")
+	if !found {
+		return 0, 0, false, nil
+	}
+	switch {
+	case a == "":
+		n, perr := strconv.ParseInt(b, 10, 64)
+		if perr != nil {
+			return 0, 0, false, nil
+		}
+		if n == 0 || size == 0 {
+			return 0, 0, false, s3err.InvalidRange
+		}
+		if n > size {
+			n = size
+		}
+		return size - n, size - 1, true, nil
+	default:
+		s, perr := strconv.ParseInt(a, 10, 64)
+		if perr != nil {
+			return 0, 0, false, nil
+		}
+		e := size - 1
+		if b != "" {
+			if e, perr = strconv.ParseInt(b, 10, 64); perr != nil || e < s {
+				return 0, 0, false, nil
+			}
+		}
+		if s >= size {
+			return 0, 0, false, s3err.InvalidRange
+		}
+		if e >= size {
+			e = size - 1
+		}
+		return s, e, true, nil
+	}
+}
+
+func parseHTTPTime(v string) (time.Time, bool) {
+	t, err := http.ParseTime(v)
+	return t, err == nil
+}
+
+// readPreconditions applies If-Match, If-None-Match, If-Modified-Since
+// and If-Unmodified-Since, in the order RFC 9110 gives them.
+func readPreconditions(h http.Header, o meta.Object) error {
+	mod := o.Modified.Truncate(time.Second)
+	if im := h.Get("If-Match"); im != "" {
+		if !etagMatches(im, o.ETag) {
+			return s3err.PreconditionFailed
+		}
+	} else if v := h.Get("If-Unmodified-Since"); v != "" {
+		if t, ok := parseHTTPTime(v); ok && mod.After(t) {
+			return s3err.PreconditionFailed
+		}
+	}
+	if inm := h.Get("If-None-Match"); inm != "" {
+		if etagMatches(inm, o.ETag) {
+			return s3err.NotModified
+		}
+	} else if v := h.Get("If-Modified-Since"); v != "" {
+		if t, ok := parseHTTPTime(v); ok && !mod.After(t) {
+			return s3err.NotModified
+		}
+	}
+	return nil
+}
+
+var responseOverrides = map[string]string{
+	"response-content-type":        "Content-Type",
+	"response-content-language":    "Content-Language",
+	"response-expires":             "Expires",
+	"response-cache-control":       "Cache-Control",
+	"response-content-disposition": "Content-Disposition",
+	"response-content-encoding":    "Content-Encoding",
+}
+
+func setObjectHeaders(w http.ResponseWriter, o meta.Object) {
+	h := w.Header()
+	for k, v := range o.Headers {
+		h.Set(k, v)
+	}
+	for k, v := range o.UserMeta {
+		h["X-Amz-Meta-"+k] = []string{v}
+	}
+	h.Set("ETag", quoteETag(o.ETag))
+	h.Set("Last-Modified", o.Modified.Format(http.TimeFormat))
+	h.Set("Accept-Ranges", "bytes")
+	if len(o.Tags) > 0 {
+		h.Set("X-Amz-Tagging-Count", strconv.Itoa(len(o.Tags)))
+	}
+	if o.PartCount > 0 {
+		h.Set("X-Amz-Mp-Parts-Count", strconv.Itoa(o.PartCount))
+	}
+}
+
+func (s *Server) getObject(w http.ResponseWriter, req *request, head bool) error {
+	if _, err := s.bucketFor(req, req.bucket); err != nil {
+		return err
+	}
+	o, err := s.Meta.GetObject(req.bucket, req.key)
+	if err != nil {
+		return err
+	}
+	if err := readPreconditions(req.Header, o); err != nil {
+		if errors.Is(err, s3err.NotModified) {
+			w.Header().Set("ETag", quoteETag(o.ETag))
+			w.Header().Set("Last-Modified", o.Modified.Format(http.TimeFormat))
+		}
+		return err
+	}
+
+	start, end := int64(0), o.Size-1
+	partial := false
+	if pn := req.query.Get("partNumber"); pn != "" {
+		n, err := strconv.Atoi(pn)
+		if err != nil || n < 1 || n > maxParts {
+			return s3err.InvalidArgument.WithMessage("Part number must be an integer between 1 and 10000, inclusive")
+		}
+		if req.Header.Get("Range") != "" {
+			return s3err.InvalidRequest.WithMessage("Cannot specify both Range header and partNumber query parameter")
+		}
+		if o.PartCount == 0 {
+			if n != 1 {
+				return s3err.InvalidPart
+			}
+		} else {
+			if n > len(o.Segments) {
+				return s3err.InvalidPart
+			}
+			start = 0
+			for _, seg := range o.Segments[:n-1] {
+				start += seg.Size
+			}
+			end = start + o.Segments[n-1].Size - 1
+			partial = true
+		}
+	} else {
+		rs, re, ok, err := parseRange(req.Header.Get("Range"), o.Size)
+		if err != nil {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", o.Size))
+			return err
+		}
+		if ok {
+			start, end, partial = rs, re, true
+		}
+	}
+
+	setObjectHeaders(w, o)
+	for param, header := range responseOverrides {
+		if v := req.query.Get(param); v != "" {
+			w.Header().Set(header, v)
+		}
+	}
+	length := end - start + 1
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	status := http.StatusOK
+	if partial {
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, o.Size))
+		status = http.StatusPartialContent
+	}
+	if head || length == 0 {
+		w.WriteHeader(status)
+		return nil
+	}
+	rc := s.objectReader(req.Context(), o, start, end)
+	defer rc.Close()
+	w.WriteHeader(status)
+	if _, err := io.Copy(w, rc); err != nil {
+		// Headers are sent; all we can do is cut the connection short.
+		s.log().Warn("GetObject stream failed", "id", req.id, "bucket", req.bucket, "key", req.key, "err", err)
+	}
+	return nil
+}
+
+func (s *Server) deleteObject(w http.ResponseWriter, req *request) error {
+	if _, err := s.bucketFor(req, req.bucket); err != nil {
+		return err
+	}
+	var cond meta.Precondition
+	if im := req.Header.Get("If-Match"); im != "" {
+		cond = func(cur *meta.Object) error {
+			if cur == nil {
+				return s3err.NoSuchKey
+			}
+			if !etagMatches(im, cur.ETag) {
+				return s3err.PreconditionFailed
+			}
+			return nil
+		}
+	}
+	deleted, err := s.Meta.DeleteObject(req.bucket, req.key, cond)
+	if err != nil {
+		return err
+	}
+	s.freeBlobs(deleted.Blobs()...)
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
+
+func (s *Server) deleteObjects(w http.ResponseWriter, req *request) error {
+	if _, err := s.bucketFor(req, req.bucket); err != nil {
+		return err
+	}
+	body, err := bodyReader(req, req.auth.ContentLength)
+	if err != nil {
+		return err
+	}
+	var in struct {
+		Quiet   bool `xml:"Quiet"`
+		Objects []struct {
+			Key       string `xml:"Key"`
+			VersionID string `xml:"VersionId"`
+		} `xml:"Object"`
+	}
+	if err := readXML(body, &in); err != nil {
+		return err
+	}
+	if len(in.Objects) == 0 || len(in.Objects) > maxDeleteObjects {
+		return s3err.MalformedXML
+	}
+	type deletedXML struct {
+		Key string `xml:"Key"`
+	}
+	type errorXML struct {
+		Key     string `xml:"Key"`
+		Code    string `xml:"Code"`
+		Message string `xml:"Message"`
+	}
+	var out struct {
+		XMLName xml.Name     `xml:"DeleteResult"`
+		Xmlns   string       `xml:"xmlns,attr"`
+		Deleted []deletedXML `xml:"Deleted"`
+		Errors  []errorXML   `xml:"Error"`
+	}
+	out.Xmlns = xmlns
+	for _, o := range in.Objects {
+		if o.VersionID != "" && o.VersionID != "null" {
+			out.Errors = append(out.Errors, errorXML{o.Key, "NoSuchVersion", "The specified version does not exist."})
+			continue
+		}
+		deleted, err := s.Meta.DeleteObject(req.bucket, o.Key, nil)
+		if err != nil {
+			se, _ := toS3Error(err)
+			out.Errors = append(out.Errors, errorXML{o.Key, se.Code, se.Message})
+			continue
+		}
+		s.freeBlobs(deleted.Blobs()...)
+		if !in.Quiet {
+			out.Deleted = append(out.Deleted, deletedXML{o.Key})
+		}
+	}
+	return writeXML(w, http.StatusOK, out)
+}
+
+// copySource parses x-amz-copy-source into a bucket and key.
+func copySource(req *request) (bucket, key string, err error) {
+	src := req.Header.Get("X-Amz-Copy-Source")
+	src, version, _ := strings.Cut(src, "?versionId=")
+	if version != "" && version != "null" {
+		return "", "", s3err.NotImplemented.WithMessage("Versioning is not implemented yet.")
+	}
+	src, err = url.PathUnescape(src)
+	if err != nil {
+		return "", "", s3err.InvalidArgument.WithMessage("Invalid copy source encoding")
+	}
+	bucket, key, ok := strings.Cut(strings.TrimPrefix(src, "/"), "/")
+	if !ok || bucket == "" || key == "" {
+		return "", "", s3err.InvalidArgument.WithMessage("Copy Source must mention the source bucket and key: sourcebucket/sourcekey")
+	}
+	return bucket, key, nil
+}
+
+// copySourceObject loads and checks the source object of a copy.
+func (s *Server) copySourceObject(req *request) (meta.Object, error) {
+	sb, sk, err := copySource(req)
+	if err != nil {
+		return meta.Object{}, err
+	}
+	if _, err := s.bucketFor(req, sb); err != nil {
+		return meta.Object{}, err
+	}
+	src, err := s.Meta.GetObject(sb, sk)
+	if err != nil {
+		return src, err
+	}
+	h := http.Header{}
+	for _, k := range []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"} {
+		if v := req.Header.Get("X-Amz-Copy-Source-" + k); v != "" {
+			h.Set(k, v)
+		}
+	}
+	if err := readPreconditions(h, src); err != nil {
+		return src, s3err.PreconditionFailed
+	}
+	return src, nil
+}
+
+func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
+	if _, err := s.bucketFor(req, req.bucket); err != nil {
+		return err
+	}
+	src, err := s.copySourceObject(req)
+	if err != nil {
+		return err
+	}
+	if src.Size > MaxPutSize {
+		return s3err.InvalidRequest.WithMessage("The specified copy source is larger than the maximum allowable size for a copy source: 5368709120")
+	}
+	metaDirective := strings.ToUpper(req.Header.Get("X-Amz-Metadata-Directive"))
+	tagDirective := strings.ToUpper(req.Header.Get("X-Amz-Tagging-Directive"))
+	if src.Bucket == req.bucket && src.Key == req.key && metaDirective != "REPLACE" && tagDirective != "REPLACE" {
+		return s3err.InvalidRequest.WithMessage("This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.")
+	}
+	headers, userMeta, tags := src.Headers, src.UserMeta, src.Tags
+	switch metaDirective {
+	case "", "COPY":
+	case "REPLACE":
+		if headers, userMeta, err = objectHeaders(req.Header); err != nil {
+			return err
+		}
+	default:
+		return s3err.InvalidArgument.WithMessage("Unknown metadata directive.")
+	}
+	switch tagDirective {
+	case "", "COPY":
+	case "REPLACE":
+		if tags, err = parseTagging(req.Header.Get("X-Amz-Tagging")); err != nil {
+			return err
+		}
+	default:
+		return s3err.InvalidArgument.WithMessage("Unknown tagging directive.")
+	}
+	cond, err := writePreconditions(req.Header)
+	if err != nil {
+		return err
+	}
+
+	var rc io.ReadCloser = io.NopCloser(strings.NewReader(""))
+	if src.Size > 0 {
+		rc = s.objectReader(req.Context(), src, 0, src.Size-1)
+	}
+	id, info, err := s.storeBlob(req.Context(), rc)
+	rc.Close()
+	if err != nil {
+		return err
+	}
+	obj := meta.Object{
+		Bucket: req.bucket, Key: req.key, Size: info.Size, ETag: engine.MD5Hex(info.MD5),
+		Modified: s.now(), Owner: req.auth.Creds.Owner,
+		Headers: headers, UserMeta: userMeta, Tags: tags,
+		Segments: []meta.Segment{{Blob: id, Size: info.Size}},
+	}
+	replaced, err := s.Meta.PutObject(obj, cond)
+	if err != nil {
+		s.freeBlobs(id)
+		return err
+	}
+	s.freeBlobs(replaced.Blobs()...)
+	return writeXML(w, http.StatusOK, struct {
+		XMLName      xml.Name `xml:"CopyObjectResult"`
+		Xmlns        string   `xml:"xmlns,attr"`
+		ETag         string   `xml:"ETag"`
+		LastModified string   `xml:"LastModified"`
+	}{Xmlns: xmlns, ETag: quoteETag(obj.ETag), LastModified: isoTime(obj.Modified)})
+}
+
+type tagXML struct {
+	Key   string `xml:"Key"`
+	Value string `xml:"Value"`
+}
+
+type taggingXML struct {
+	XMLName xml.Name `xml:"Tagging"`
+	Xmlns   string   `xml:"xmlns,attr,omitempty"`
+	TagSet  []tagXML `xml:"TagSet>Tag"`
+}
+
+func (s *Server) getObjectTagging(w http.ResponseWriter, req *request) error {
+	if _, err := s.bucketFor(req, req.bucket); err != nil {
+		return err
+	}
+	o, err := s.Meta.GetObject(req.bucket, req.key)
+	if err != nil {
+		return err
+	}
+	out := taggingXML{Xmlns: xmlns, TagSet: []tagXML{}}
+	for k, v := range o.Tags {
+		out.TagSet = append(out.TagSet, tagXML{k, v})
+	}
+	return writeXML(w, http.StatusOK, out)
+}
+
+func (s *Server) putObjectTagging(w http.ResponseWriter, req *request) error {
+	if _, err := s.bucketFor(req, req.bucket); err != nil {
+		return err
+	}
+	body, err := bodyReader(req, req.auth.ContentLength)
+	if err != nil {
+		return err
+	}
+	var in taggingXML
+	if err := readXML(body, &in); err != nil {
+		return err
+	}
+	tags := map[string]string{}
+	for _, t := range in.TagSet {
+		if _, dup := tags[t.Key]; dup {
+			return s3err.InvalidTag.WithMessage("Cannot provide multiple Tags with the same key")
+		}
+		tags[t.Key] = t.Value
+	}
+	if err := validateTags(tags); err != nil {
+		return err
+	}
+	if err := s.Meta.UpdateObject(req.bucket, req.key, func(o *meta.Object) error {
+		o.Tags = tags
+		return nil
+	}); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusOK)
+	return nil
+}
+
+func (s *Server) deleteObjectTagging(w http.ResponseWriter, req *request) error {
+	if _, err := s.bucketFor(req, req.bucket); err != nil {
+		return err
+	}
+	if err := s.Meta.UpdateObject(req.bucket, req.key, func(o *meta.Object) error {
+		o.Tags = nil
+		return nil
+	}); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusNoContent)
+	return nil
+}
