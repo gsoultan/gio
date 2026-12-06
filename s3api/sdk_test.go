@@ -39,6 +39,8 @@ const (
 
 type env struct {
 	t      *testing.T
+	h      *s3api.Server
+	store  *meta.Bolt
 	srv    *httptest.Server
 	client *s3.Client
 	eng    *engine.Mem
@@ -66,6 +68,7 @@ func newEnvWith(t *testing.T, useTLS bool) *env {
 			testAK:  {AccessKey: testAK, SecretKey: testSK, Owner: "root"},
 			"OTHER": {AccessKey: "OTHER", SecretKey: "other-secret-key", Owner: "other"},
 		}},
+		MasterKey: bytes.Repeat([]byte{7}, 32),
 	}
 	var srv *httptest.Server
 	if useTLS {
@@ -78,7 +81,7 @@ func newEnvWith(t *testing.T, useTLS bool) *env {
 	if useTLS {
 		client = s3.New(client.Options(), func(o *s3.Options) { o.HTTPClient = srv.Client() })
 	}
-	return &env{t: t, srv: srv, client: client, eng: eng}
+	return &env{t: t, h: h, store: store, srv: srv, client: client, eng: eng}
 }
 
 func clientFor(url, ak, sk string) *s3.Client {
@@ -722,9 +725,9 @@ func TestUnsupportedFeatures(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	e.mkBucket("nimpl")
-	_, err := e.client.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: aws.String("nimpl")})
+	_, err := e.client.GetBucketCors(ctx, &s3.GetBucketCorsInput{Bucket: aws.String("nimpl")})
 	if errCode(err) != "NotImplemented" {
-		t.Fatalf("policy: %v", err)
+		t.Fatalf("cors: %v", err)
 	}
 	v, err := e.client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String("nimpl")})
 	if err != nil || v.Status != "" {

@@ -2,12 +2,15 @@ package s3api
 
 import (
 	"context"
+	"crypto/md5"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +18,7 @@ import (
 	"github.com/gsoultan/gio/engine"
 	"github.com/gsoultan/gio/meta"
 	"github.com/gsoultan/gio/s3err"
+	"github.com/gsoultan/gio/sse"
 )
 
 // Standard headers stored with an object and returned on GET and HEAD.
@@ -57,9 +61,6 @@ func objectHeaders(h http.Header) (headers, userMeta map[string]string, err erro
 	if size > 2048 {
 		return nil, nil, &s3err.Error{Code: "MetadataTooLarge", Status: http.StatusBadRequest, Message: "Your metadata headers exceed the maximum allowed metadata size."}
 	}
-	if h.Get("X-Amz-Server-Side-Encryption") != "" || h.Get("X-Amz-Server-Side-Encryption-Customer-Algorithm") != "" {
-		return nil, nil, s3err.NotImplemented.WithMessage("Server-side encryption is not implemented yet.")
-	}
 	return headers, userMeta, nil
 }
 
@@ -90,15 +91,57 @@ func validateTags(tags map[string]string) error {
 	return nil
 }
 
-// storeBlob writes r to a new engine blob.
-func (s *Server) storeBlob(ctx context.Context, r io.Reader) (engine.BlobID, engine.BlobInfo, error) {
-	id := engine.NewBlobID()
-	info, err := s.Engine.Put(ctx, id, r)
-	if err != nil {
-		s.Engine.Delete(context.WithoutCancel(ctx), id)
-		return id, info, err
+// storedBlob describes a blob written by storeBlob. Size and MD5 are of
+// the plaintext, also for an encrypted blob.
+type storedBlob struct {
+	id    engine.BlobID
+	size  int64
+	md5   [16]byte
+	nonce []byte
+}
+
+func (b storedBlob) segment() meta.Segment {
+	return meta.Segment{Blob: b.id, Size: b.size, Nonce: b.nonce}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int64
+	h hash.Hash
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	c.h.Write(p[:n])
+	return n, err
+}
+
+// storeBlob writes r to a new engine blob, encrypted with dataKey if it is
+// not nil.
+func (s *Server) storeBlob(ctx context.Context, r io.Reader, dataKey []byte) (storedBlob, error) {
+	out := storedBlob{id: engine.NewBlobID()}
+	var plain *countingReader
+	if dataKey != nil {
+		out.nonce = sse.NewPrefix()
+		plain = &countingReader{r: r, h: md5.New()}
+		enc, err := sse.NewEncryptReader(plain, dataKey, out.nonce)
+		if err != nil {
+			return out, err
+		}
+		r = enc
 	}
-	return id, info, nil
+	info, err := s.Engine.Put(ctx, out.id, r)
+	if err != nil {
+		s.Engine.Delete(context.WithoutCancel(ctx), out.id)
+		return out, err
+	}
+	out.size, out.md5 = info.Size, info.MD5
+	if plain != nil {
+		out.size = plain.n
+		copy(out.md5[:], plain.h.Sum(nil))
+	}
+	return out, nil
 }
 
 // freeBlobs deletes blobs that no metadata record points at any more.
@@ -149,7 +192,8 @@ func etagMatches(header, etag string) bool {
 }
 
 func (s *Server) putObject(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	b, err := s.bucketFor(req, req.bucket, req.key, actPutObject)
+	if err != nil {
 		return err
 	}
 	length, err := contentLength(req)
@@ -171,35 +215,54 @@ func (s *Server) putObject(w http.ResponseWriter, req *request) error {
 	if err != nil {
 		return err
 	}
+	enc, dataKey, err := s.newEncryption(req, b, req.key)
+	if err != nil {
+		return err
+	}
 	body, err := bodyReader(req, length)
 	if err != nil {
 		return err
 	}
-	id, info, err := s.storeBlob(req.Context(), body)
+	blob, err := s.storeBlob(req.Context(), body, dataKey)
 	if err != nil {
 		return err
 	}
-	etag := engine.MD5Hex(info.MD5)
-	obj := meta.Object{
-		Bucket: req.bucket, Key: req.key, Size: info.Size, ETag: etag,
-		Modified: s.now(), Owner: req.auth.Creds.Owner,
-		Headers: headers, UserMeta: userMeta, Tags: tags,
-		Segments: []meta.Segment{{Blob: id, Size: info.Size}},
+	obj := &meta.Object{
+		Bucket: req.bucket, Key: req.key, Size: blob.size, ETag: engine.MD5Hex(blob.md5),
+		Modified: s.now(), Owner: b.Owner,
+		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
+		Segments: []meta.Segment{blob.segment()},
 	}
 	replaced, err := s.Meta.PutObject(obj, cond)
 	if err != nil {
-		s.freeBlobs(id)
+		s.freeBlobs(blob.id)
 		return err
 	}
 	s.freeBlobs(replaced.Blobs()...)
 	checksumHeaders(w, req)
-	w.Header().Set("ETag", quoteETag(etag))
+	s.writeHeaders(w, b, obj)
+	w.Header().Set("ETag", quoteETag(obj.ETag))
 	w.WriteHeader(http.StatusOK)
 	return nil
 }
 
-// objectReader streams bytes [start, end] of an object across its segments.
-func (s *Server) objectReader(ctx context.Context, o meta.Object, start, end int64) io.ReadCloser {
+// writeHeaders sets the version, encryption and expiration headers that
+// object writes and reads share.
+func (s *Server) writeHeaders(w http.ResponseWriter, b meta.Bucket, o *meta.Object) {
+	// Like S3, writes to a bucket that has never been versioned or whose
+	// versioning is suspended (the "null" version) carry no version id.
+	if b.Versioning != "" && o.VersionID != "" && o.VersionID != meta.NullVersion {
+		w.Header().Set("X-Amz-Version-Id", o.VersionID)
+	}
+	sseHeaders(w, o.SSE)
+	if exp := s.expirationHeader(b, o); exp != "" {
+		w.Header().Set("X-Amz-Expiration", exp)
+	}
+}
+
+// objectReader streams bytes [start, end] of an object across its
+// segments, decrypting with dataKey if the object is encrypted.
+func (s *Server) objectReader(ctx context.Context, o meta.Object, start, end int64, dataKey []byte) io.ReadCloser {
 	pr, pw := io.Pipe()
 	go func() {
 		var off int64
@@ -211,7 +274,15 @@ func (s *Server) objectReader(ctx context.Context, o meta.Object, start, end int
 			}
 			from := max(start, segStart) - segStart
 			to := min(end, segEnd) - segStart
-			rc, err := s.Engine.Get(ctx, seg.Blob, from, to-from+1)
+			var rc io.ReadCloser
+			var err error
+			if dataKey != nil {
+				blob := seg.Blob
+				fetch := func(off, n int64) (io.ReadCloser, error) { return s.Engine.Get(ctx, blob, off, n) }
+				rc, err = sse.NewDecryptReader(fetch, dataKey, seg.Nonce, seg.Size, from, to)
+			} else {
+				rc, err = s.Engine.Get(ctx, seg.Blob, from, to-from+1)
+			}
 			if err != nil {
 				pw.CloseWithError(err)
 				return
@@ -330,11 +401,34 @@ func setObjectHeaders(w http.ResponseWriter, o meta.Object) {
 	}
 }
 
+// loadObject reads the version of an object a request names. A request
+// that lands on a delete marker gets the marker headers S3 sends.
+func (s *Server) loadObject(w http.ResponseWriter, req *request, bucket, key, versionID string) (meta.Object, error) {
+	o, err := s.Meta.GetObject(bucket, key, versionID)
+	var dm *meta.DeleteMarkerError
+	switch {
+	case errors.As(err, &dm):
+		if w != nil {
+			w.Header().Set("X-Amz-Delete-Marker", "true")
+			w.Header().Set("X-Amz-Version-Id", dm.VersionID)
+		}
+		if dm.Explicit {
+			return o, s3err.MethodNotAllowed
+		}
+		return o, s3err.NoSuchKey
+	case errors.Is(err, meta.ErrObjectNotFound) && versionID != "":
+		return o, s3err.NoSuchVersion
+	}
+	return o, err
+}
+
 func (s *Server) getObject(w http.ResponseWriter, req *request, head bool) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	vid := req.query.Get("versionId")
+	b, err := s.bucketFor(req, req.bucket, req.key, versionedAction(req, actGetObject, actGetObjectVersion))
+	if err != nil {
 		return err
 	}
-	o, err := s.Meta.GetObject(req.bucket, req.key)
+	o, err := s.loadObject(w, req, req.bucket, req.key, vid)
 	if err != nil {
 		return err
 	}
@@ -345,7 +439,6 @@ func (s *Server) getObject(w http.ResponseWriter, req *request, head bool) error
 		}
 		return err
 	}
-
 	start, end := int64(0), o.Size-1
 	partial := false
 	if pn := req.query.Get("partNumber"); pn != "" {
@@ -382,7 +475,15 @@ func (s *Server) getObject(w http.ResponseWriter, req *request, head bool) error
 		}
 	}
 
+	dataKey, err := s.dataKey(req, o.SSE, req.bucket, req.key, ownPrefix)
+	if err != nil {
+		return err
+	}
 	setObjectHeaders(w, o)
+	if vid != "" {
+		w.Header().Set("X-Amz-Version-Id", o.VersionID)
+	}
+	s.writeHeaders(w, b, &o)
 	for param, header := range responseOverrides {
 		if v := req.query.Get(param); v != "" {
 			w.Header().Set(header, v)
@@ -399,7 +500,7 @@ func (s *Server) getObject(w http.ResponseWriter, req *request, head bool) error
 		w.WriteHeader(status)
 		return nil
 	}
-	rc := s.objectReader(req.Context(), o, start, end)
+	rc := s.objectReader(req.Context(), o, start, end, dataKey)
 	defer rc.Close()
 	w.WriteHeader(status)
 	if _, err := io.Copy(w, rc); err != nil {
@@ -409,33 +510,59 @@ func (s *Server) getObject(w http.ResponseWriter, req *request, head bool) error
 	return nil
 }
 
+func ifMatchCondition(im string) meta.Precondition {
+	if im == "" {
+		return nil
+	}
+	return func(cur *meta.Object) error {
+		if cur == nil {
+			return s3err.NoSuchKey
+		}
+		if !etagMatches(im, cur.ETag) {
+			return s3err.PreconditionFailed
+		}
+		return nil
+	}
+}
+
+// deleteVersion runs a delete and frees blobs nothing points at any more.
+func (s *Server) deleteVersion(bucket, key, versionID string, cond meta.Precondition) (meta.DeleteResult, error) {
+	res, err := s.Meta.DeleteObject(bucket, key, versionID, cond)
+	if err != nil {
+		return res, err
+	}
+	if res.Removed != nil && !res.Removed.DeleteMarker {
+		s.freeBlobs(res.Removed.Blobs()...)
+	}
+	return res, nil
+}
+
 func (s *Server) deleteObject(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	vid := req.query.Get("versionId")
+	if _, err := s.bucketFor(req, req.bucket, req.key, versionedAction(req, actDeleteObject, actDeleteObjectVersion)); err != nil {
 		return err
 	}
-	var cond meta.Precondition
-	if im := req.Header.Get("If-Match"); im != "" {
-		cond = func(cur *meta.Object) error {
-			if cur == nil {
-				return s3err.NoSuchKey
-			}
-			if !etagMatches(im, cur.ETag) {
-				return s3err.PreconditionFailed
-			}
-			return nil
-		}
-	}
-	deleted, err := s.Meta.DeleteObject(req.bucket, req.key, cond)
+	res, err := s.deleteVersion(req.bucket, req.key, vid, ifMatchCondition(req.Header.Get("If-Match")))
 	if err != nil {
 		return err
 	}
-	s.freeBlobs(deleted.Blobs()...)
+	switch {
+	case res.Marker != nil:
+		w.Header().Set("X-Amz-Delete-Marker", "true")
+		w.Header().Set("X-Amz-Version-Id", res.Marker.VersionID)
+	case vid != "":
+		w.Header().Set("X-Amz-Version-Id", vid)
+		if res.Removed != nil && res.Removed.DeleteMarker {
+			w.Header().Set("X-Amz-Delete-Marker", "true")
+		}
+	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
 
 func (s *Server) deleteObjects(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	b, err := s.Meta.GetBucket(req.bucket)
+	if err != nil {
 		return err
 	}
 	body, err := bodyReader(req, req.auth.ContentLength)
@@ -456,12 +583,16 @@ func (s *Server) deleteObjects(w http.ResponseWriter, req *request) error {
 		return s3err.MalformedXML
 	}
 	type deletedXML struct {
-		Key string `xml:"Key"`
+		Key                   string `xml:"Key"`
+		VersionID             string `xml:"VersionId,omitempty"`
+		DeleteMarker          bool   `xml:"DeleteMarker,omitempty"`
+		DeleteMarkerVersionID string `xml:"DeleteMarkerVersionId,omitempty"`
 	}
 	type errorXML struct {
-		Key     string `xml:"Key"`
-		Code    string `xml:"Code"`
-		Message string `xml:"Message"`
+		Key       string `xml:"Key"`
+		VersionID string `xml:"VersionId,omitempty"`
+		Code      string `xml:"Code"`
+		Message   string `xml:"Message"`
 	}
 	var out struct {
 		XMLName xml.Name     `xml:"DeleteResult"`
@@ -470,55 +601,76 @@ func (s *Server) deleteObjects(w http.ResponseWriter, req *request) error {
 		Errors  []errorXML   `xml:"Error"`
 	}
 	out.Xmlns = xmlns
+	anyAllowed := false
 	for _, o := range in.Objects {
-		if o.VersionID != "" && o.VersionID != "null" {
-			out.Errors = append(out.Errors, errorXML{o.Key, "NoSuchVersion", "The specified version does not exist."})
+		action := actDeleteObject
+		if o.VersionID != "" {
+			action = actDeleteObjectVersion
+		}
+		if err := s.allowed(req, b, o.Key, action); err != nil {
+			se, _ := toS3Error(err)
+			out.Errors = append(out.Errors, errorXML{o.Key, o.VersionID, se.Code, se.Message})
 			continue
 		}
-		deleted, err := s.Meta.DeleteObject(req.bucket, o.Key, nil)
+		anyAllowed = true
+		res, err := s.deleteVersion(req.bucket, o.Key, o.VersionID, nil)
 		if err != nil {
 			se, _ := toS3Error(err)
-			out.Errors = append(out.Errors, errorXML{o.Key, se.Code, se.Message})
+			out.Errors = append(out.Errors, errorXML{o.Key, o.VersionID, se.Code, se.Message})
 			continue
 		}
-		s.freeBlobs(deleted.Blobs()...)
-		if !in.Quiet {
-			out.Deleted = append(out.Deleted, deletedXML{o.Key})
+		if in.Quiet {
+			continue
 		}
+		d := deletedXML{Key: o.Key, VersionID: o.VersionID}
+		if res.Marker != nil {
+			d.DeleteMarker, d.DeleteMarkerVersionID = true, res.Marker.VersionID
+		} else if res.Removed != nil && res.Removed.DeleteMarker {
+			d.DeleteMarker, d.DeleteMarkerVersionID = true, res.Removed.VersionID
+		}
+		out.Deleted = append(out.Deleted, d)
+	}
+	if !anyAllowed && req.auth.Anonymous {
+		return s3err.AccessDenied
 	}
 	return writeXML(w, http.StatusOK, out)
 }
 
-// copySource parses x-amz-copy-source into a bucket and key.
-func copySource(req *request) (bucket, key string, err error) {
+// copySource parses x-amz-copy-source into a bucket, key and version.
+func copySource(req *request) (bucket, key, version string, err error) {
 	src := req.Header.Get("X-Amz-Copy-Source")
-	src, version, _ := strings.Cut(src, "?versionId=")
-	if version != "" && version != "null" {
-		return "", "", s3err.NotImplemented.WithMessage("Versioning is not implemented yet.")
-	}
+	src, version, _ = strings.Cut(src, "?versionId=")
 	src, err = url.PathUnescape(src)
 	if err != nil {
-		return "", "", s3err.InvalidArgument.WithMessage("Invalid copy source encoding")
+		return "", "", "", s3err.InvalidArgument.WithMessage("Invalid copy source encoding")
 	}
 	bucket, key, ok := strings.Cut(strings.TrimPrefix(src, "/"), "/")
 	if !ok || bucket == "" || key == "" {
-		return "", "", s3err.InvalidArgument.WithMessage("Copy Source must mention the source bucket and key: sourcebucket/sourcekey")
+		return "", "", "", s3err.InvalidArgument.WithMessage("Copy Source must mention the source bucket and key: sourcebucket/sourcekey")
 	}
-	return bucket, key, nil
+	return bucket, key, version, nil
 }
 
-// copySourceObject loads and checks the source object of a copy.
-func (s *Server) copySourceObject(req *request) (meta.Object, error) {
-	sb, sk, err := copySource(req)
+// copySourceObject loads and checks the source object of a copy, and
+// returns its data key if it is encrypted.
+func (s *Server) copySourceObject(w http.ResponseWriter, req *request) (meta.Object, []byte, error) {
+	sb, sk, sv, err := copySource(req)
 	if err != nil {
-		return meta.Object{}, err
+		return meta.Object{}, nil, err
 	}
-	if _, err := s.bucketFor(req, sb); err != nil {
-		return meta.Object{}, err
+	action := actGetObject
+	if sv != "" {
+		action = actGetObjectVersion
 	}
-	src, err := s.Meta.GetObject(sb, sk)
+	if _, err := s.bucketFor(req, sb, sk, action); err != nil {
+		return meta.Object{}, nil, err
+	}
+	src, err := s.loadObject(nil, req, sb, sk, sv)
 	if err != nil {
-		return src, err
+		if errors.Is(err, s3err.MethodNotAllowed) {
+			err = s3err.InvalidRequest.WithMessage("The source of a copy request may not specifically refer to a delete marker by version id.")
+		}
+		return src, nil, err
 	}
 	h := http.Header{}
 	for _, k := range []string{"If-Match", "If-None-Match", "If-Modified-Since", "If-Unmodified-Since"} {
@@ -527,16 +679,24 @@ func (s *Server) copySourceObject(req *request) (meta.Object, error) {
 		}
 	}
 	if err := readPreconditions(h, src); err != nil {
-		return src, s3err.PreconditionFailed
+		return src, nil, s3err.PreconditionFailed
 	}
-	return src, nil
+	dataKey, err := s.dataKey(req, src.SSE, sb, sk, copySourcePrefx)
+	if err != nil {
+		return src, nil, err
+	}
+	if src.VersionID != "" && (sv != "" || src.VersionID != meta.NullVersion) {
+		w.Header().Set("X-Amz-Copy-Source-Version-Id", src.VersionID)
+	}
+	return src, dataKey, nil
 }
 
 func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	b, err := s.bucketFor(req, req.bucket, req.key, actPutObject)
+	if err != nil {
 		return err
 	}
-	src, err := s.copySourceObject(req)
+	src, srcKey, err := s.copySourceObject(w, req)
 	if err != nil {
 		return err
 	}
@@ -545,7 +705,9 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 	}
 	metaDirective := strings.ToUpper(req.Header.Get("X-Amz-Metadata-Directive"))
 	tagDirective := strings.ToUpper(req.Header.Get("X-Amz-Tagging-Directive"))
-	if src.Bucket == req.bucket && src.Key == req.key && metaDirective != "REPLACE" && tagDirective != "REPLACE" {
+	changesEncryption := req.Header.Get(hdrSSE) != "" || req.Header.Get(hdrSSECAlgo) != "" ||
+		(src.SSE != nil && src.SSE.Algorithm == sseC)
+	if src.Bucket == req.bucket && src.Key == req.key && metaDirective != "REPLACE" && tagDirective != "REPLACE" && !changesEncryption {
 		return s3err.InvalidRequest.WithMessage("This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.")
 	}
 	headers, userMeta, tags := src.Headers, src.UserMeta, src.Tags
@@ -571,28 +733,33 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 	if err != nil {
 		return err
 	}
+	enc, dataKey, err := s.newEncryption(req, b, req.key)
+	if err != nil {
+		return err
+	}
 
 	var rc io.ReadCloser = io.NopCloser(strings.NewReader(""))
 	if src.Size > 0 {
-		rc = s.objectReader(req.Context(), src, 0, src.Size-1)
+		rc = s.objectReader(req.Context(), src, 0, src.Size-1, srcKey)
 	}
-	id, info, err := s.storeBlob(req.Context(), rc)
+	blob, err := s.storeBlob(req.Context(), rc, dataKey)
 	rc.Close()
 	if err != nil {
 		return err
 	}
-	obj := meta.Object{
-		Bucket: req.bucket, Key: req.key, Size: info.Size, ETag: engine.MD5Hex(info.MD5),
-		Modified: s.now(), Owner: req.auth.Creds.Owner,
-		Headers: headers, UserMeta: userMeta, Tags: tags,
-		Segments: []meta.Segment{{Blob: id, Size: info.Size}},
+	obj := &meta.Object{
+		Bucket: req.bucket, Key: req.key, Size: blob.size, ETag: engine.MD5Hex(blob.md5),
+		Modified: s.now(), Owner: b.Owner,
+		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
+		Segments: []meta.Segment{blob.segment()},
 	}
 	replaced, err := s.Meta.PutObject(obj, cond)
 	if err != nil {
-		s.freeBlobs(id)
+		s.freeBlobs(blob.id)
 		return err
 	}
 	s.freeBlobs(replaced.Blobs()...)
+	s.writeHeaders(w, b, obj)
 	return writeXML(w, http.StatusOK, struct {
 		XMLName      xml.Name `xml:"CopyObjectResult"`
 		Xmlns        string   `xml:"xmlns,attr"`
@@ -613,22 +780,51 @@ type taggingXML struct {
 }
 
 func (s *Server) getObjectTagging(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	vid := req.query.Get("versionId")
+	if _, err := s.bucketFor(req, req.bucket, req.key, versionedAction(req, actGetObjectTagging, actGetObjectVersionTagging)); err != nil {
 		return err
 	}
-	o, err := s.Meta.GetObject(req.bucket, req.key)
+	o, err := s.loadObject(w, req, req.bucket, req.key, vid)
 	if err != nil {
 		return err
+	}
+	if vid != "" {
+		w.Header().Set("X-Amz-Version-Id", o.VersionID)
 	}
 	out := taggingXML{Xmlns: xmlns, TagSet: []tagXML{}}
 	for k, v := range o.Tags {
 		out.TagSet = append(out.TagSet, tagXML{k, v})
 	}
+	sort.Slice(out.TagSet, func(i, j int) bool { return out.TagSet[i].Key < out.TagSet[j].Key })
 	return writeXML(w, http.StatusOK, out)
 }
 
+// updateTags changes the tags of the version a request names.
+func (s *Server) updateTags(w http.ResponseWriter, req *request, tags map[string]string) error {
+	vid := req.query.Get("versionId")
+	var version string
+	err := s.Meta.UpdateObject(req.bucket, req.key, vid, func(o *meta.Object) error {
+		o.Tags = tags
+		version = o.VersionID
+		return nil
+	})
+	var dm *meta.DeleteMarkerError
+	switch {
+	case errors.As(err, &dm) && dm.Explicit:
+		return s3err.MethodNotAllowed
+	case errors.Is(err, meta.ErrObjectNotFound) && vid != "":
+		return s3err.NoSuchVersion
+	case err != nil:
+		return err
+	}
+	if vid != "" {
+		w.Header().Set("X-Amz-Version-Id", version)
+	}
+	return nil
+}
+
 func (s *Server) putObjectTagging(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	if _, err := s.bucketFor(req, req.bucket, req.key, versionedAction(req, actPutObjectTagging, actPutObjectVersionTagging)); err != nil {
 		return err
 	}
 	body, err := bodyReader(req, req.auth.ContentLength)
@@ -649,10 +845,7 @@ func (s *Server) putObjectTagging(w http.ResponseWriter, req *request) error {
 	if err := validateTags(tags); err != nil {
 		return err
 	}
-	if err := s.Meta.UpdateObject(req.bucket, req.key, func(o *meta.Object) error {
-		o.Tags = tags
-		return nil
-	}); err != nil {
+	if err := s.updateTags(w, req, tags); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusOK)
@@ -660,13 +853,10 @@ func (s *Server) putObjectTagging(w http.ResponseWriter, req *request) error {
 }
 
 func (s *Server) deleteObjectTagging(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	if _, err := s.bucketFor(req, req.bucket, req.key, versionedAction(req, actDeleteObjectTagging, actDeleteObjectVerTagging)); err != nil {
 		return err
 	}
-	if err := s.Meta.UpdateObject(req.bucket, req.key, func(o *meta.Object) error {
-		o.Tags = nil
-		return nil
-	}); err != nil {
+	if err := s.updateTags(w, req, nil); err != nil {
 		return err
 	}
 	w.WriteHeader(http.StatusNoContent)

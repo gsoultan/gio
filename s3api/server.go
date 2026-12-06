@@ -44,6 +44,17 @@ type Server struct {
 	Logger      *slog.Logger
 	// Now is the clock for object timestamps. Defaults to time.Now.
 	Now func() time.Time
+	// MasterKey is the 256-bit key that seals per-object data keys for
+	// SSE-S3. Without it, SSE-S3 requests are refused.
+	MasterKey []byte
+	// AllowInsecureSSEC accepts customer-provided keys over plain HTTP.
+	// S3 refuses them; this exists for tests and TLS-terminating proxies.
+	AllowInsecureSSEC bool
+	// LifecycleDay is the length of a lifecycle "day". Defaults to 24h;
+	// tests shorten it.
+	LifecycleDay time.Duration
+
+	policies policyCache
 }
 
 func (s *Server) region() string {
@@ -92,6 +103,18 @@ func newRequestID() string {
 
 // ServeHTTP implements http.Handler.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.serve(w, r, nil)
+}
+
+// ServeAs serves a path-style S3 request on behalf of creds, which the
+// caller has already authenticated. The admin console uses it so that
+// browser actions go through the same handlers, policies and encryption
+// as SDK requests.
+func (s *Server) ServeAs(w http.ResponseWriter, r *http.Request, creds auth.Credentials) {
+	s.serve(w, r, &auth.Result{Creds: creds, Body: r.Body, ContentLength: r.ContentLength})
+}
+
+func (s *Server) serve(w http.ResponseWriter, r *http.Request, pre *auth.Result) {
 	req := &request{Request: r, id: newRequestID(), query: r.URL.Query()}
 	w.Header().Set("X-Amz-Request-Id", req.id)
 	w.Header().Set("Server", "gio")
@@ -102,11 +125,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"status", rec.status, "dur", time.Since(start), "payload", payloadMode(r))
 	}()
 
-	req.bucket, req.key = s.route(r)
-	res, err := s.Verifier.Verify(r)
-	if err != nil {
-		s.writeError(rec, req, err)
-		return
+	res := pre
+	if pre == nil {
+		req.bucket, req.key = s.route(r)
+		var err error
+		if res, err = s.Verifier.Verify(r); err != nil {
+			s.writeError(rec, req, err)
+			return
+		}
+	} else {
+		req.bucket, req.key, _ = strings.Cut(strings.TrimPrefix(r.URL.Path, "/"), "/")
 	}
 	req.auth = res
 	if res.Body != nil {
@@ -138,10 +166,10 @@ func (s *Server) route(r *http.Request) (bucket, key string) {
 // Subresources gio does not implement yet. Requests for them get a clean
 // NotImplemented error instead of being mistaken for a plain object call.
 var unsupportedSubresources = []string{
-	"accelerate", "acl", "analytics", "attributes", "cors", "encryption",
-	"intelligent-tiering", "inventory", "legal-hold", "lifecycle", "logging",
-	"metrics", "notification", "object-lock", "ownershipControls", "policy",
-	"policyStatus", "publicAccessBlock", "replication", "requestPayment",
+	"accelerate", "acl", "analytics", "attributes", "cors",
+	"intelligent-tiering", "inventory", "legal-hold", "logging",
+	"metrics", "notification", "object-lock", "ownershipControls",
+	"publicAccessBlock", "replication", "requestPayment",
 	"restore", "retention", "select", "torrent", "website",
 }
 
@@ -156,6 +184,9 @@ func (s *Server) dispatch(w http.ResponseWriter, req *request) error {
 	}
 	for _, sub := range unsupportedSubresources {
 		if req.has(sub) {
+			if sub == "acl" && req.Method == http.MethodGet {
+				return s.getACL(w, req)
+			}
 			return s3err.NotImplemented.WithMessage("The " + sub + " subresource is not implemented.")
 		}
 	}
@@ -168,14 +199,30 @@ func (s *Server) dispatch(w http.ResponseWriter, req *request) error {
 func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 	switch req.Method {
 	case http.MethodPut:
-		if req.has("versioning") || req.has("tagging") {
+		switch {
+		case req.has("versioning"):
+			return s.putBucketVersioning(w, req)
+		case req.has("policy"):
+			return s.putBucketPolicy(w, req)
+		case req.has("encryption"):
+			return s.putBucketEncryption(w, req)
+		case req.has("lifecycle"):
+			return s.putBucketLifecycle(w, req)
+		case req.has("tagging"):
 			return s3err.NotImplemented
 		}
 		return s.createBucket(w, req)
 	case http.MethodHead:
 		return s.headBucket(w, req)
 	case http.MethodDelete:
-		if req.has("tagging") {
+		switch {
+		case req.has("policy"):
+			return s.deleteBucketPolicy(w, req)
+		case req.has("encryption"):
+			return s.deleteBucketEncryption(w, req)
+		case req.has("lifecycle"):
+			return s.deleteBucketLifecycle(w, req)
+		case req.has("tagging"):
 			return s3err.NotImplemented
 		}
 		return s.deleteBucket(w, req)
@@ -185,6 +232,14 @@ func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 			return s.getBucketLocation(w, req)
 		case req.has("versioning"):
 			return s.getBucketVersioning(w, req)
+		case req.has("policyStatus"):
+			return s.getBucketPolicyStatus(w, req)
+		case req.has("policy"):
+			return s.getBucketPolicy(w, req)
+		case req.has("encryption"):
+			return s.getBucketEncryption(w, req)
+		case req.has("lifecycle"):
+			return s.getBucketLifecycle(w, req)
 		case req.has("uploads"):
 			return s.listMultipartUploads(w, req)
 		case req.has("versions"):

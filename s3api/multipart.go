@@ -24,7 +24,8 @@ func newUploadID() string {
 }
 
 func (s *Server) createMultipartUpload(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	b, err := s.bucketFor(req, req.bucket, req.key, actPutObject)
+	if err != nil {
 		return err
 	}
 	headers, userMeta, err := objectHeaders(req.Header)
@@ -35,14 +36,19 @@ func (s *Server) createMultipartUpload(w http.ResponseWriter, req *request) erro
 	if err != nil {
 		return err
 	}
+	enc, _, err := s.newEncryption(req, b, req.key)
+	if err != nil {
+		return err
+	}
 	u := meta.Upload{
 		Bucket: req.bucket, Key: req.key, ID: newUploadID(),
-		Owner: req.auth.Creds.Owner, Initiated: s.now(),
-		Headers: headers, UserMeta: userMeta, Tags: tags,
+		Owner: b.Owner, Initiated: s.now(),
+		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
 	}
 	if err := s.Meta.CreateUpload(u); err != nil {
 		return err
 	}
+	sseHeaders(w, enc)
 	return writeXML(w, http.StatusOK, struct {
 		XMLName  xml.Name `xml:"InitiateMultipartUploadResult"`
 		Xmlns    string   `xml:"xmlns,attr"`
@@ -60,16 +66,27 @@ func partNumber(req *request) (int, error) {
 	return n, nil
 }
 
+// uploadFor loads the upload a part request names and unseals its data
+// key, which for SSE-C needs the customer key headers on every part.
+func (s *Server) uploadFor(req *request) (meta.Upload, []byte, error) {
+	u, err := s.Meta.GetUpload(req.bucket, req.key, req.query.Get("uploadId"))
+	if err != nil {
+		return u, nil, err
+	}
+	dataKey, err := s.dataKey(req, u.SSE, req.bucket, req.key, ownPrefix)
+	return u, dataKey, err
+}
+
 // storePart writes a part blob and records it against the upload.
-func (s *Server) storePart(req *request, n int, r io.Reader) (meta.Part, error) {
-	id, info, err := s.storeBlob(req.Context(), r)
+func (s *Server) storePart(req *request, n int, r io.Reader, dataKey []byte) (meta.Part, error) {
+	blob, err := s.storeBlob(req.Context(), r, dataKey)
 	if err != nil {
 		return meta.Part{}, err
 	}
-	p := meta.Part{Number: n, ETag: engine.MD5Hex(info.MD5), Size: info.Size, Blob: id, Modified: s.now()}
+	p := meta.Part{Number: n, ETag: engine.MD5Hex(blob.md5), Size: blob.size, Blob: blob.id, Nonce: blob.nonce, Modified: s.now()}
 	replaced, err := s.Meta.PutPart(req.bucket, req.key, req.query.Get("uploadId"), p)
 	if err != nil {
-		s.freeBlobs(id)
+		s.freeBlobs(blob.id)
 		return p, err
 	}
 	if replaced != nil {
@@ -79,14 +96,15 @@ func (s *Server) storePart(req *request, n int, r io.Reader) (meta.Part, error) 
 }
 
 func (s *Server) uploadPart(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	if _, err := s.bucketFor(req, req.bucket, req.key, actPutObject); err != nil {
 		return err
 	}
 	n, err := partNumber(req)
 	if err != nil {
 		return err
 	}
-	if _, err := s.Meta.GetUpload(req.bucket, req.key, req.query.Get("uploadId")); err != nil {
+	u, dataKey, err := s.uploadFor(req)
+	if err != nil {
 		return err
 	}
 	length, err := contentLength(req)
@@ -100,28 +118,30 @@ func (s *Server) uploadPart(w http.ResponseWriter, req *request) error {
 	if err != nil {
 		return err
 	}
-	p, err := s.storePart(req, n, body)
+	p, err := s.storePart(req, n, body, dataKey)
 	if err != nil {
 		return err
 	}
 	checksumHeaders(w, req)
+	sseHeaders(w, u.SSE)
 	w.Header().Set("ETag", quoteETag(p.ETag))
 	w.WriteHeader(http.StatusOK)
 	return nil
 }
 
 func (s *Server) uploadPartCopy(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	if _, err := s.bucketFor(req, req.bucket, req.key, actPutObject); err != nil {
 		return err
 	}
 	n, err := partNumber(req)
 	if err != nil {
 		return err
 	}
-	if _, err := s.Meta.GetUpload(req.bucket, req.key, req.query.Get("uploadId")); err != nil {
+	u, dataKey, err := s.uploadFor(req)
+	if err != nil {
 		return err
 	}
-	src, err := s.copySourceObject(req)
+	src, srcKey, err := s.copySourceObject(w, req)
 	if err != nil {
 		return err
 	}
@@ -138,13 +158,14 @@ func (s *Server) uploadPartCopy(w http.ResponseWriter, req *request) error {
 	}
 	var rc io.ReadCloser = io.NopCloser(strings.NewReader(""))
 	if end >= start {
-		rc = s.objectReader(req.Context(), src, start, end)
+		rc = s.objectReader(req.Context(), src, start, end, srcKey)
 	}
-	p, err := s.storePart(req, n, rc)
+	p, err := s.storePart(req, n, rc, dataKey)
 	rc.Close()
 	if err != nil {
 		return err
 	}
+	sseHeaders(w, u.SSE)
 	return writeXML(w, http.StatusOK, struct {
 		XMLName      xml.Name `xml:"CopyPartResult"`
 		Xmlns        string   `xml:"xmlns,attr"`
@@ -154,7 +175,8 @@ func (s *Server) uploadPartCopy(w http.ResponseWriter, req *request) error {
 }
 
 func (s *Server) completeMultipartUpload(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	b, err := s.bucketFor(req, req.bucket, req.key, actPutObject)
+	if err != nil {
 		return err
 	}
 	uploadID := req.query.Get("uploadId")
@@ -208,7 +230,7 @@ func (s *Server) completeMultipartUpload(w http.ResponseWriter, req *request) er
 		md5s.Write(raw)
 		size += p.Size
 		used = append(used, p)
-		segments = append(segments, meta.Segment{Blob: p.Blob, Size: p.Size})
+		segments = append(segments, meta.Segment{Blob: p.Blob, Size: p.Size, Nonce: p.Nonce})
 	}
 	if size > MaxObjectSize {
 		return s3err.EntityTooLarge
@@ -218,10 +240,10 @@ func (s *Server) completeMultipartUpload(w http.ResponseWriter, req *request) er
 		return err
 	}
 	etag := fmt.Sprintf("%s-%d", hex.EncodeToString(md5s.Sum(nil)), len(used))
-	obj := meta.Object{
+	obj := &meta.Object{
 		Bucket: req.bucket, Key: req.key, Size: size, ETag: etag,
-		Modified: s.now(), Owner: u.Owner,
-		Headers: u.Headers, UserMeta: u.UserMeta, Tags: u.Tags,
+		Modified: s.now(), Owner: b.Owner,
+		Headers: u.Headers, UserMeta: u.UserMeta, Tags: u.Tags, SSE: u.SSE,
 		Segments: segments, PartCount: len(used),
 	}
 	replaced, unused, err := s.Meta.CompleteUpload(req.bucket, req.key, uploadID, used, obj, cond)
@@ -232,6 +254,7 @@ func (s *Server) completeMultipartUpload(w http.ResponseWriter, req *request) er
 	for _, p := range unused {
 		s.freeBlobs(p.Blob)
 	}
+	s.writeHeaders(w, b, obj)
 	return writeXML(w, http.StatusOK, struct {
 		XMLName  xml.Name `xml:"CompleteMultipartUploadResult"`
 		Xmlns    string   `xml:"xmlns,attr"`
@@ -243,7 +266,7 @@ func (s *Server) completeMultipartUpload(w http.ResponseWriter, req *request) er
 }
 
 func (s *Server) abortMultipartUpload(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	if _, err := s.bucketFor(req, req.bucket, req.key, actAbortMultipartUpload); err != nil {
 		return err
 	}
 	parts, err := s.Meta.AbortUpload(req.bucket, req.key, req.query.Get("uploadId"))
@@ -258,7 +281,7 @@ func (s *Server) abortMultipartUpload(w http.ResponseWriter, req *request) error
 }
 
 func (s *Server) listParts(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	if _, err := s.bucketFor(req, req.bucket, req.key, actListMultipartUploadParts); err != nil {
 		return err
 	}
 	uploadID := req.query.Get("uploadId")
@@ -316,7 +339,7 @@ func (s *Server) listParts(w http.ResponseWriter, req *request) error {
 }
 
 func (s *Server) listMultipartUploads(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	if _, err := s.bucketFor(req, req.bucket, "", actListBucketMultipart); err != nil {
 		return err
 	}
 	q := req.query

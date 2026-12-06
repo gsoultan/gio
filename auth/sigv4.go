@@ -37,6 +37,8 @@ type Credentials struct {
 	SecretKey string
 	// Owner is the account the key acts for. Buckets record it.
 	Owner string
+	// Admin users can manage other users in the admin console.
+	Admin bool `json:",omitempty"`
 }
 
 // Store looks up credentials by access key.
@@ -63,6 +65,11 @@ type Verifier struct {
 // Result is what a verified request carries forward.
 type Result struct {
 	Creds Credentials
+	// Anonymous is set for requests that carry no signature. Only bucket
+	// policies can grant them access.
+	Anonymous bool
+	// Presigned is set when the signature came in the query string.
+	Presigned bool
 	// Body replaces r.Body. It verifies the payload hash or chunk
 	// signatures as it is read and fails at EOF if they do not match.
 	Body io.ReadCloser
@@ -122,7 +129,7 @@ func (v *Verifier) Verify(r *http.Request) (*Result, error) {
 	if q.Has("Signature") || q.Has("AWSAccessKeyId") {
 		return nil, s3err.InvalidRequest.WithMessage("Only AWS Signature Version 4 is supported.")
 	}
-	return nil, s3err.AccessDenied
+	return &Result{Anonymous: true, Body: r.Body, ContentLength: r.ContentLength}, nil
 }
 
 func parseCredential(s string) (ak, date, region, service string, ok bool) {
@@ -253,7 +260,7 @@ func (v *Verifier) verifyQuery(r *http.Request, q url.Values) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Result{Creds: creds, Body: r.Body, ContentLength: r.ContentLength}, nil
+	return &Result{Creds: creds, Presigned: true, Body: r.Body, ContentLength: r.ContentLength}, nil
 }
 
 // check rebuilds the canonical request and compares signatures.

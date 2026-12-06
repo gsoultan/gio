@@ -42,6 +42,8 @@ func toS3Error(err error) (*s3err.Error, bool) {
 		return s3err.BucketNotEmpty, true
 	case errors.Is(err, meta.ErrBucketExists):
 		return s3err.BucketAlreadyOwnedByYou, true
+	case errors.Is(err, meta.ErrInvalidVersion):
+		return s3err.InvalidArgument.WithMessage("Invalid version id specified"), true
 	case errors.Is(err, meta.ErrPartMismatch):
 		return s3err.InvalidPart, true
 	case errors.Is(err, io.ErrUnexpectedEOF):
@@ -75,7 +77,7 @@ func (s *Server) writeError(w http.ResponseWriter, req *request, err error) {
 	switch se.Code {
 	case "NoSuchBucket", "BucketNotEmpty", "BucketAlreadyOwnedByYou", "BucketAlreadyExists":
 		body.BucketName = req.bucket
-	case "NoSuchKey":
+	case "NoSuchKey", "NoSuchVersion":
 		body.Key = req.key
 	}
 	w.Header().Set("Content-Type", "application/xml")
