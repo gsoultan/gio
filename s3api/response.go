@@ -44,6 +44,8 @@ func toS3Error(err error) (*s3err.Error, bool) {
 		return s3err.BucketAlreadyOwnedByYou, true
 	case errors.Is(err, meta.ErrInvalidVersion):
 		return s3err.InvalidArgument.WithMessage("Invalid version id specified"), true
+	case errors.Is(err, meta.ErrNotLeader):
+		return s3err.ServiceUnavailable, true
 	case errors.Is(err, meta.ErrPartMismatch):
 		return s3err.InvalidPart, true
 	case errors.Is(err, io.ErrUnexpectedEOF):

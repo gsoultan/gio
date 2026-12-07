@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/gsoultan/gio/auth"
@@ -54,8 +55,22 @@ type Server struct {
 	// tests shorten it.
 	LifecycleDay time.Duration
 
-	policies policyCache
+	// IsLeader, when set, says whether this node runs background work
+	// such as lifecycle rules. In a cluster only the leader does.
+	IsLeader func() bool
+	// Targets are the webhooks and replication destinations bucket
+	// configurations can name.
+	Targets *Targets
+
+	policies  policyCache
+	repl      replClients
+	feedStats feedCounters
+	metrics   *serverMetrics
+
+	lifecycleActions atomic.Int64
 }
+
+func (s *Server) leader() bool { return s.IsLeader == nil || s.IsLeader() }
 
 func (s *Server) region() string {
 	if s.Region == "" {
@@ -121,6 +136,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, pre *auth.Result)
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	defer func() {
+		s.observe(req, rec, start)
 		s.log().Debug("request", "id", req.id, "method", r.Method, "path", r.URL.Path,
 			"status", rec.status, "dur", time.Since(start), "payload", payloadMode(r))
 	}()
@@ -168,8 +184,8 @@ func (s *Server) route(r *http.Request) (bucket, key string) {
 var unsupportedSubresources = []string{
 	"accelerate", "acl", "analytics", "attributes", "cors",
 	"intelligent-tiering", "inventory", "legal-hold", "logging",
-	"metrics", "notification", "object-lock", "ownershipControls",
-	"publicAccessBlock", "replication", "requestPayment",
+	"metrics", "object-lock", "ownershipControls",
+	"publicAccessBlock", "requestPayment",
 	"restore", "retention", "select", "torrent", "website",
 }
 
@@ -208,6 +224,10 @@ func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 			return s.putBucketEncryption(w, req)
 		case req.has("lifecycle"):
 			return s.putBucketLifecycle(w, req)
+		case req.has("notification"):
+			return s.putBucketNotification(w, req)
+		case req.has("replication"):
+			return s.putBucketReplication(w, req)
 		case req.has("tagging"):
 			return s3err.NotImplemented
 		}
@@ -222,6 +242,8 @@ func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 			return s.deleteBucketEncryption(w, req)
 		case req.has("lifecycle"):
 			return s.deleteBucketLifecycle(w, req)
+		case req.has("replication"):
+			return s.deleteBucketReplication(w, req)
 		case req.has("tagging"):
 			return s3err.NotImplemented
 		}
@@ -240,6 +262,10 @@ func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 			return s.getBucketEncryption(w, req)
 		case req.has("lifecycle"):
 			return s.getBucketLifecycle(w, req)
+		case req.has("notification"):
+			return s.getBucketNotification(w, req)
+		case req.has("replication"):
+			return s.getBucketReplication(w, req)
 		case req.has("uploads"):
 			return s.listMultipartUploads(w, req)
 		case req.has("versions"):
@@ -314,6 +340,13 @@ func (s *Server) dispatchObject(w http.ResponseWriter, req *request) error {
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	bytes  int64
+}
+
+func (s *statusRecorder) Write(p []byte) (int, error) {
+	n, err := s.ResponseWriter.Write(p)
+	s.bytes += int64(n)
+	return n, err
 }
 
 func (s *statusRecorder) WriteHeader(code int) {

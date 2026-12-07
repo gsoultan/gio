@@ -244,8 +244,9 @@ func (s *Server) completeMultipartUpload(w http.ResponseWriter, req *request) er
 		Bucket: req.bucket, Key: req.key, Size: size, ETag: etag,
 		Modified: s.now(), Owner: b.Owner,
 		Headers: u.Headers, UserMeta: u.UserMeta, Tags: u.Tags, SSE: u.SSE,
-		Segments: segments, PartCount: len(used),
+		Segments: segments, PartCount: len(used), Event: meta.EventCompleteMultipart,
 	}
+	s.markReplication(req, b, obj)
 	replaced, unused, err := s.Meta.CompleteUpload(req.bucket, req.key, uploadID, used, obj, cond)
 	if err != nil {
 		return err

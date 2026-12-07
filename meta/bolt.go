@@ -24,6 +24,8 @@ import (
 //	uploads/<bucket>/<key>\x00<id>   -> Upload
 //	parts/<uploadID>/<uint16 part>   -> Part
 //	users/<access key>               -> User
+//	changes/<uint64 seq>             -> Change, the change log
+//	config/<name>                    -> server-wide settings
 //	sys/schema                       -> schema version
 //
 // Keys are sorted bytewise, which is the order S3 lists keys in. A version's
@@ -36,6 +38,10 @@ type Bolt struct {
 
 	mu      sync.Mutex
 	lastSeq uint64
+
+	// repl, when set, replicates every write; wmu serializes writes then.
+	repl Replicator
+	wmu  sync.Mutex
 }
 
 func (s *Bolt) now() time.Time {
@@ -69,7 +75,7 @@ func OpenBolt(path string, noSync bool) (*Bolt, error) {
 	}
 	s := &Bolt{db: db}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{bkBuckets, bkObjects, bkVersions, bkUploads, bkParts, bkUsers, bkSys} {
+		for _, b := range [][]byte{bkBuckets, bkObjects, bkVersions, bkUploads, bkParts, bkUsers, bkSys, bkChanges, bkConfig} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -154,7 +160,7 @@ func validVersionID(id string) bool {
 	return err == nil
 }
 
-func put(b *bolt.Bucket, k []byte, v any) error {
+func put(b interface{ Put(k, v []byte) error }, k []byte, v any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -162,7 +168,7 @@ func put(b *bolt.Bucket, k []byte, v any) error {
 	return b.Put(k, data)
 }
 
-func get[T any](b *bolt.Bucket, k []byte) (*T, error) {
+func get[T any](b interface{ Get(k []byte) []byte }, k []byte) (*T, error) {
 	data := b.Get(k)
 	if data == nil {
 		return nil, nil
@@ -175,7 +181,7 @@ func get[T any](b *bolt.Bucket, k []byte) (*T, error) {
 }
 
 // objBucket returns objects/<bucket>, or ErrBucketNotFound.
-func objBucket(tx *bolt.Tx, bucket string) (*bolt.Bucket, error) {
+func objBucket(tx *Tx, bucket string) (*Bkt, error) {
 	b := tx.Bucket(bkObjects).Bucket([]byte(bucket))
 	if b == nil {
 		return nil, ErrBucketNotFound
@@ -184,7 +190,7 @@ func objBucket(tx *bolt.Tx, bucket string) (*bolt.Bucket, error) {
 }
 
 // verBucket returns versions/<bucket>, or ErrBucketNotFound.
-func verBucket(tx *bolt.Tx, bucket string) (*bolt.Bucket, error) {
+func verBucket(tx *Tx, bucket string) (*Bkt, error) {
 	b := tx.Bucket(bkVersions).Bucket([]byte(bucket))
 	if b == nil {
 		return nil, ErrBucketNotFound
@@ -192,7 +198,7 @@ func verBucket(tx *bolt.Tx, bucket string) (*bolt.Bucket, error) {
 	return b, nil
 }
 
-func uploadBucket(tx *bolt.Tx, bucket string) (*bolt.Bucket, error) {
+func uploadBucket(tx *Tx, bucket string) (*Bkt, error) {
 	b := tx.Bucket(bkUploads).Bucket([]byte(bucket))
 	if b == nil {
 		return nil, ErrBucketNotFound
@@ -221,7 +227,7 @@ func partKey(n int) []byte {
 
 // CreateBucket implements Store.
 func (s *Bolt) CreateBucket(bk Bucket) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(func(tx *Tx) error {
 		bb := tx.Bucket(bkBuckets)
 		if bb.Get([]byte(bk.Name)) != nil {
 			return ErrBucketExists
@@ -235,7 +241,7 @@ func (s *Bolt) CreateBucket(bk Bucket) error {
 	})
 }
 
-func getBucketTx(tx *bolt.Tx, name string) (*Bucket, error) {
+func getBucketTx(tx *Tx, name string) (*Bucket, error) {
 	b, err := get[Bucket](tx.Bucket(bkBuckets), []byte(name))
 	if err != nil {
 		return nil, err
@@ -249,7 +255,7 @@ func getBucketTx(tx *bolt.Tx, name string) (*Bucket, error) {
 // GetBucket implements Store.
 func (s *Bolt) GetBucket(name string) (Bucket, error) {
 	var out Bucket
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *Tx) error {
 		b, err := getBucketTx(tx, name)
 		if err != nil {
 			return err
@@ -263,7 +269,7 @@ func (s *Bolt) GetBucket(name string) (Bucket, error) {
 // ListBuckets implements Store.
 func (s *Bolt) ListBuckets() ([]Bucket, error) {
 	var out []Bucket
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *Tx) error {
 		return tx.Bucket(bkBuckets).ForEach(func(k, v []byte) error {
 			var b Bucket
 			if err := json.Unmarshal(v, &b); err != nil {
@@ -278,7 +284,7 @@ func (s *Bolt) ListBuckets() ([]Bucket, error) {
 
 // UpdateBucket implements Store.
 func (s *Bolt) UpdateBucket(name string, fn func(b *Bucket) error) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(func(tx *Tx) error {
 		b, err := getBucketTx(tx, name)
 		if err != nil {
 			return err
@@ -295,7 +301,7 @@ func (s *Bolt) UpdateBucket(name string, fn func(b *Bucket) error) error {
 // DeleteBucket implements Store.
 func (s *Bolt) DeleteBucket(name string) ([]Part, error) {
 	var abandoned []Part
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(func(tx *Tx) error {
 		if _, err := getBucketTx(tx, name); err != nil {
 			return err
 		}
@@ -362,7 +368,7 @@ func decodeVersion(bucket string, k, v []byte) (Object, error) {
 }
 
 // latestVersion returns the newest version of key, or nil.
-func latestVersion(vb *bolt.Bucket, bucket, key string) (*Object, error) {
+func latestVersion(vb *Bkt, bucket, key string) (*Object, error) {
 	prefix := []byte(key + "\x00")
 	k, v := vb.Cursor().Seek(prefix)
 	if k == nil || !bytes.HasPrefix(k, prefix) {
@@ -376,7 +382,7 @@ func latestVersion(vb *bolt.Bucket, bucket, key string) (*Object, error) {
 }
 
 // findVersion returns the version of key with the given id, or nil.
-func findVersion(vb *bolt.Bucket, bucket, key, versionID string) (*Object, error) {
+func findVersion(vb *Bkt, bucket, key, versionID string) (*Object, error) {
 	if versionID != NullVersion {
 		v := vb.Get(versionKey(key, versionID))
 		if v == nil {
@@ -402,7 +408,7 @@ func findVersion(vb *bolt.Bucket, bucket, key, versionID string) (*Object, error
 	return nil, nil
 }
 
-func currentObject(ob *bolt.Bucket, bucket, key string) (*Object, error) {
+func currentObject(ob *Bkt, bucket, key string) (*Object, error) {
 	v := ob.Get([]byte(key))
 	if v == nil {
 		return nil, nil
@@ -418,7 +424,7 @@ func currentObject(ob *bolt.Bucket, bucket, key string) (*Object, error) {
 // GetObject implements Store.
 func (s *Bolt) GetObject(bucket, key, versionID string) (Object, error) {
 	var out Object
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *Tx) error {
 		ob, err := objBucket(tx, bucket)
 		if err != nil {
 			return err
@@ -473,7 +479,7 @@ func (s *Bolt) GetObject(bucket, key, versionID string) (Object, error) {
 // version of its key. In a bucket without versioning enabled it becomes the
 // "null" version, replacing the previous null version, which is returned
 // unless it was a delete marker.
-func (s *Bolt) writeVersionTx(tx *bolt.Tx, bk *Bucket, obj *Object) (*Object, error) {
+func (s *Bolt) writeVersionTx(tx *Tx, bk *Bucket, obj *Object, event string) (*Object, error) {
 	ob, err := objBucket(tx, obj.Bucket)
 	if err != nil {
 		return nil, err
@@ -505,13 +511,16 @@ func (s *Bolt) writeVersionTx(tx *bolt.Tx, bk *Bucket, obj *Object) (*Object, er
 		return nil, err
 	}
 	obj.IsLatest = true
+	if err := logChange(tx, changeFor(obj, event, s.now())); err != nil {
+		return nil, err
+	}
 	if obj.DeleteMarker {
 		return replaced, ob.Delete([]byte(obj.Key))
 	}
 	return replaced, put(ob, []byte(obj.Key), obj)
 }
 
-func (s *Bolt) putObjectTx(tx *bolt.Tx, obj *Object, cond Precondition) (*Object, error) {
+func (s *Bolt) putObjectTx(tx *Tx, obj *Object, cond Precondition) (*Object, error) {
 	bk, err := getBucketTx(tx, obj.Bucket)
 	if err != nil {
 		return nil, err
@@ -530,13 +539,17 @@ func (s *Bolt) putObjectTx(tx *bolt.Tx, obj *Object, cond Precondition) (*Object
 		}
 	}
 	obj.DeleteMarker = false
-	return s.writeVersionTx(tx, bk, obj)
+	event := obj.Event
+	if event == "" {
+		event = EventPut
+	}
+	return s.writeVersionTx(tx, bk, obj, event)
 }
 
 // PutObject implements Store.
 func (s *Bolt) PutObject(obj *Object, cond Precondition) (*Object, error) {
 	var replaced *Object
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(func(tx *Tx) error {
 		var err error
 		replaced, err = s.putObjectTx(tx, obj, cond)
 		return err
@@ -545,12 +558,16 @@ func (s *Bolt) PutObject(obj *Object, cond Precondition) (*Object, error) {
 }
 
 // DeleteObject implements Store.
-func (s *Bolt) DeleteObject(bucket, key, versionID string, cond Precondition) (DeleteResult, error) {
+func (s *Bolt) DeleteObject(bucket, key, versionID string, cond Precondition, cause string) (DeleteResult, error) {
+	delEvent, markerEvent := EventDelete, EventDeleteMarker
+	if cause == CauseLifecycle {
+		delEvent, markerEvent = EventLifecycleDelete, EventLifecycleDeleteMarker
+	}
 	var res DeleteResult
 	if versionID != "" && !validVersionID(versionID) {
 		return res, ErrInvalidVersion
 	}
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(func(tx *Tx) error {
 		res = DeleteResult{}
 		bk, err := getBucketTx(tx, bucket)
 		if err != nil {
@@ -583,10 +600,13 @@ func (s *Bolt) DeleteObject(bucket, key, versionID string, cond Precondition) (D
 				if err := vb.Delete(versionKey(key, cur.Seq)); err != nil {
 					return err
 				}
+				if err := logChange(tx, changeFor(cur, delEvent, s.now())); err != nil {
+					return err
+				}
 				return ob.Delete([]byte(key))
 			}
 			marker := &Object{Bucket: bucket, Key: key, DeleteMarker: true, Modified: s.now(), Owner: bk.Owner}
-			replaced, err := s.writeVersionTx(tx, bk, marker)
+			replaced, err := s.writeVersionTx(tx, bk, marker, markerEvent)
 			if err != nil {
 				return err
 			}
@@ -627,7 +647,7 @@ func (s *Bolt) UpdateObject(bucket, key, versionID string, fn func(o *Object) er
 	if versionID != "" && !validVersionID(versionID) {
 		return ErrInvalidVersion
 	}
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(func(tx *Tx) error {
 		ob, err := objBucket(tx, bucket)
 		if err != nil {
 			return err
@@ -676,9 +696,9 @@ func afterPrefix(p string) []byte { return []byte(p + "\xff") }
 func (s *Bolt) ListObjects(bucket string, opts ListOptions) (ListResult, error) {
 	var res ListResult
 	if opts.MaxKeys <= 0 {
-		return res, s.db.View(func(tx *bolt.Tx) error { _, err := objBucket(tx, bucket); return err })
+		return res, s.view(func(tx *Tx) error { _, err := objBucket(tx, bucket); return err })
 	}
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *Tx) error {
 		ob, err := objBucket(tx, bucket)
 		if err != nil {
 			return err
@@ -738,7 +758,7 @@ func (s *Bolt) ListObjects(bucket string, opts ListOptions) (ListResult, error) 
 // ListVersions implements Store.
 func (s *Bolt) ListVersions(bucket string, opts VersionListOptions) (VersionListResult, error) {
 	var res VersionListResult
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *Tx) error {
 		vb, err := verBucket(tx, bucket)
 		if err != nil {
 			return err
@@ -832,7 +852,7 @@ func (s *Bolt) ListVersions(bucket string, opts VersionListOptions) (VersionList
 
 // CreateUpload implements Store.
 func (s *Bolt) CreateUpload(u Upload) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(func(tx *Tx) error {
 		ub, err := uploadBucket(tx, u.Bucket)
 		if err != nil {
 			return err
@@ -844,7 +864,7 @@ func (s *Bolt) CreateUpload(u Upload) error {
 	})
 }
 
-func getUploadTx(tx *bolt.Tx, bucket, key, id string) (*Upload, error) {
+func getUploadTx(tx *Tx, bucket, key, id string) (*Upload, error) {
 	ub, err := uploadBucket(tx, bucket)
 	if err != nil {
 		return nil, err
@@ -862,7 +882,7 @@ func getUploadTx(tx *bolt.Tx, bucket, key, id string) (*Upload, error) {
 // GetUpload implements Store.
 func (s *Bolt) GetUpload(bucket, key, id string) (Upload, error) {
 	var out Upload
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *Tx) error {
 		u, err := getUploadTx(tx, bucket, key, id)
 		if err != nil {
 			return err
@@ -876,7 +896,7 @@ func (s *Bolt) GetUpload(bucket, key, id string) (Upload, error) {
 // PutPart implements Store.
 func (s *Bolt) PutPart(bucket, key, id string, p Part) (*Part, error) {
 	var replaced *Part
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(func(tx *Tx) error {
 		if _, err := getUploadTx(tx, bucket, key, id); err != nil {
 			return err
 		}
@@ -894,7 +914,7 @@ func (s *Bolt) PutPart(bucket, key, id string, p Part) (*Part, error) {
 	return replaced, err
 }
 
-func allParts(pb *bolt.Bucket) ([]Part, error) {
+func allParts(pb *Bkt) ([]Part, error) {
 	var out []Part
 	err := pb.ForEach(func(_, v []byte) error {
 		var p Part
@@ -911,7 +931,7 @@ func allParts(pb *bolt.Bucket) ([]Part, error) {
 func (s *Bolt) ListParts(bucket, key, id string, after, max int) ([]Part, bool, error) {
 	var out []Part
 	truncated := false
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *Tx) error {
 		if _, err := getUploadTx(tx, bucket, key, id); err != nil {
 			return err
 		}
@@ -936,7 +956,7 @@ func (s *Bolt) ListParts(bucket, key, id string, after, max int) ([]Part, bool, 
 	return out, truncated, err
 }
 
-func dropUploadTx(tx *bolt.Tx, bucket, key, id string) ([]Part, error) {
+func dropUploadTx(tx *Tx, bucket, key, id string) ([]Part, error) {
 	ub, err := uploadBucket(tx, bucket)
 	if err != nil {
 		return nil, err
@@ -957,7 +977,7 @@ func dropUploadTx(tx *bolt.Tx, bucket, key, id string) ([]Part, error) {
 func (s *Bolt) CompleteUpload(bucket, key, id string, used []Part, obj *Object, cond Precondition) (*Object, []Part, error) {
 	var replaced *Object
 	var unused []Part
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(func(tx *Tx) error {
 		if _, err := getUploadTx(tx, bucket, key, id); err != nil {
 			return err
 		}
@@ -1001,7 +1021,7 @@ func (s *Bolt) CompleteUpload(bucket, key, id string, used []Part, obj *Object, 
 // AbortUpload implements Store.
 func (s *Bolt) AbortUpload(bucket, key, id string) ([]Part, error) {
 	var parts []Part
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(func(tx *Tx) error {
 		if _, err := getUploadTx(tx, bucket, key, id); err != nil {
 			return err
 		}
@@ -1015,7 +1035,7 @@ func (s *Bolt) AbortUpload(bucket, key, id string) ([]Part, error) {
 // ListUploads implements Store.
 func (s *Bolt) ListUploads(bucket string, opts UploadListOptions) (UploadListResult, error) {
 	var res UploadListResult
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *Tx) error {
 		ub, err := uploadBucket(tx, bucket)
 		if err != nil {
 			return err
@@ -1085,7 +1105,7 @@ func (s *Bolt) ListUploads(bucket string, opts UploadListOptions) (UploadListRes
 
 // CreateUser implements Store.
 func (s *Bolt) CreateUser(u User) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(func(tx *Tx) error {
 		ub := tx.Bucket(bkUsers)
 		if ub.Get([]byte(u.AccessKey)) != nil {
 			return ErrUserExists
@@ -1097,7 +1117,7 @@ func (s *Bolt) CreateUser(u User) error {
 // GetUser implements Store.
 func (s *Bolt) GetUser(ak string) (User, error) {
 	var out User
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *Tx) error {
 		u, err := get[User](tx.Bucket(bkUsers), []byte(ak))
 		if err != nil {
 			return err
@@ -1114,7 +1134,7 @@ func (s *Bolt) GetUser(ak string) (User, error) {
 // ListUsers implements Store.
 func (s *Bolt) ListUsers() ([]User, error) {
 	var out []User
-	err := s.db.View(func(tx *bolt.Tx) error {
+	err := s.view(func(tx *Tx) error {
 		return tx.Bucket(bkUsers).ForEach(func(_, v []byte) error {
 			var u User
 			if err := json.Unmarshal(v, &u); err != nil {
@@ -1129,7 +1149,7 @@ func (s *Bolt) ListUsers() ([]User, error) {
 
 // DeleteUser implements Store.
 func (s *Bolt) DeleteUser(ak string) error {
-	return s.db.Update(func(tx *bolt.Tx) error {
+	return s.update(func(tx *Tx) error {
 		ub := tx.Bucket(bkUsers)
 		if ub.Get([]byte(ak)) == nil {
 			return ErrUserNotFound

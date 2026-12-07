@@ -62,7 +62,20 @@ type Bucket struct {
 	Encryption string `json:"encryption,omitempty"`
 	// Lifecycle is the lifecycle configuration, as S3 XML.
 	Lifecycle string `json:"lifecycle,omitempty"`
+	// Notification is the event notification configuration, as S3 XML.
+	Notification string `json:"notification,omitempty"`
+	// Replication is the bucket replication configuration, as S3 XML.
+	Replication string `json:"replication,omitempty"`
 }
+
+// Replication states of an object version, as the
+// x-amz-replication-status header reports them.
+const (
+	ReplicationPending   = "PENDING"
+	ReplicationCompleted = "COMPLETED"
+	ReplicationFailed    = "FAILED"
+	ReplicationReplica   = "REPLICA"
+)
 
 // Segment is a run of object bytes stored in one engine blob.
 type Segment struct {
@@ -110,6 +123,12 @@ type Object struct {
 	Seq string `json:"seq,omitempty"`
 	// IsLatest is filled in on reads: the version is the key's newest.
 	IsLatest bool `json:"-"`
+	// Replication is the version's bucket replication state, if any.
+	Replication string `json:"repl,omitempty"`
+
+	// Event names the operation that wrote this version, for the change
+	// log, such as EventCopy. Empty means EventPut. It is not stored.
+	Event string `json:"-"`
 }
 
 // Blobs returns the engine blobs the object references.
@@ -253,7 +272,8 @@ type Store interface {
 	PutObject(obj *Object, cond Precondition) (replaced *Object, err error)
 	// DeleteObject deletes the latest version (versionID == "") the way the
 	// bucket's versioning state says, or removes one version permanently.
-	DeleteObject(bucket, key, versionID string, cond Precondition) (DeleteResult, error)
+	// cause is "" for a client request or CauseLifecycle.
+	DeleteObject(bucket, key, versionID string, cond Precondition, cause string) (DeleteResult, error)
 	// UpdateObject rewrites one version's record in place, such as its tags.
 	UpdateObject(bucket, key, versionID string, fn func(o *Object) error) error
 	// ListObjects lists latest versions that are not delete markers.
@@ -279,6 +299,17 @@ type Store interface {
 	GetUser(accessKey string) (User, error)
 	ListUsers() ([]User, error)
 	DeleteUser(accessKey string) error
+
+	// Changes returns change log entries with Seq > after, oldest first.
+	Changes(after uint64, limit int) ([]Change, error)
+	// TrimChanges drops change log entries with Seq <= upTo.
+	TrimChanges(upTo uint64) (int, error)
+	// GetConfig and PutConfig hold small server-wide settings.
+	GetConfig(name string) ([]byte, error)
+	PutConfig(name string, value []byte) error
+	UpdateConfig(name string, fn func(old []byte) ([]byte, error)) error
+	// ForEachBlob visits every blob that metadata references.
+	ForEachBlob(fn func(id engine.BlobID) error) error
 
 	Close() error
 }
