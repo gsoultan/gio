@@ -1,6 +1,6 @@
-// Package meta stores S3 metadata: buckets, object records, multipart
-// uploads and their parts. Object bytes live in the engine; records here
-// point at engine blobs.
+// Package meta stores S3 metadata: buckets, object versions, multipart
+// uploads and their parts, and users. Object bytes live in the engine;
+// records here point at engine blobs.
 package meta
 
 import (
@@ -18,22 +18,73 @@ var (
 	ErrObjectNotFound = errors.New("meta: object not found")
 	ErrUploadNotFound = errors.New("meta: upload not found")
 	ErrPartMismatch   = errors.New("meta: part changed or missing")
+	ErrInvalidVersion = errors.New("meta: invalid version id")
+	ErrUserExists     = errors.New("meta: user exists")
+	ErrUserNotFound   = errors.New("meta: user not found")
 )
 
-// Bucket is an S3 bucket.
+// DeleteMarkerError is returned when a read lands on a delete marker. It
+// matches ErrObjectNotFound with errors.Is.
+type DeleteMarkerError struct {
+	VersionID string
+	// Explicit is true when the caller asked for this version by id. S3
+	// answers MethodNotAllowed then, and NoSuchKey otherwise.
+	Explicit bool
+}
+
+func (e *DeleteMarkerError) Error() string { return "meta: delete marker " + e.VersionID }
+
+// Is makes a DeleteMarkerError match ErrObjectNotFound.
+func (e *DeleteMarkerError) Is(target error) bool { return target == ErrObjectNotFound }
+
+// Bucket versioning states, as S3 names them. The zero value means
+// versioning was never enabled.
+const (
+	VersioningEnabled   = "Enabled"
+	VersioningSuspended = "Suspended"
+)
+
+// NullVersion is the version id of objects written while versioning is
+// off or suspended.
+const NullVersion = "null"
+
+// Bucket is an S3 bucket and its configuration.
 type Bucket struct {
 	Name    string    `json:"name"`
 	Owner   string    `json:"owner"`
 	Created time.Time `json:"created"`
+	// Versioning is "", VersioningEnabled or VersioningSuspended.
+	Versioning string `json:"versioning,omitempty"`
+	// Policy is the bucket policy document, as JSON.
+	Policy string `json:"policy,omitempty"`
+	// Encryption is the default server-side encryption algorithm applied
+	// to new objects that do not ask for one, such as "AES256".
+	Encryption string `json:"encryption,omitempty"`
+	// Lifecycle is the lifecycle configuration, as S3 XML.
+	Lifecycle string `json:"lifecycle,omitempty"`
 }
 
 // Segment is a run of object bytes stored in one engine blob.
 type Segment struct {
 	Blob engine.BlobID `json:"blob"`
-	Size int64         `json:"size"`
+	// Size is the plaintext size. An encrypted blob is larger.
+	Size int64 `json:"size"`
+	// Nonce is the per-blob nonce prefix when the object is encrypted.
+	Nonce []byte `json:"nonce,omitempty"`
 }
 
-// Object is the record for one object (one version, until versioning lands).
+// SSE records how an object is encrypted at rest.
+type SSE struct {
+	// Algorithm is "AES256" for SSE-S3 or "SSE-C" for customer keys.
+	Algorithm string `json:"alg"`
+	// SealedKey is the object's data key, sealed with the server master key
+	// (SSE-S3) or the customer's key (SSE-C).
+	SealedKey []byte `json:"key"`
+	// KeyMD5 is the base64 MD5 of the customer key, for SSE-C responses.
+	KeyMD5 string `json:"kmd5,omitempty"`
+}
+
+// Object is the record for one object version, or a delete marker.
 type Object struct {
 	Bucket   string            `json:"-"`
 	Key      string            `json:"-"`
@@ -48,6 +99,17 @@ type Object struct {
 	Segments []Segment `json:"segments"`
 	// PartCount is the number of parts for a multipart object, else 0.
 	PartCount int `json:"parts,omitempty"`
+	// SSE is set when the object is encrypted at rest.
+	SSE *SSE `json:"sse,omitempty"`
+
+	// VersionID is NullVersion or the id assigned by the store.
+	VersionID string `json:"vid,omitempty"`
+	// DeleteMarker marks a version that records a delete.
+	DeleteMarker bool `json:"dm,omitempty"`
+	// Seq orders versions of a key, newest first. Set by the store.
+	Seq string `json:"seq,omitempty"`
+	// IsLatest is filled in on reads: the version is the key's newest.
+	IsLatest bool `json:"-"`
 }
 
 // Blobs returns the engine blobs the object references.
@@ -72,6 +134,8 @@ type Upload struct {
 	Headers   map[string]string `json:"headers,omitempty"`
 	UserMeta  map[string]string `json:"meta,omitempty"`
 	Tags      map[string]string `json:"tags,omitempty"`
+	// SSE is the encryption every part is written with, if any.
+	SSE *SSE `json:"sse,omitempty"`
 }
 
 // Part is one uploaded part of a multipart upload.
@@ -81,10 +145,22 @@ type Part struct {
 	Size     int64         `json:"size"`
 	Blob     engine.BlobID `json:"blob"`
 	Modified time.Time     `json:"modified"`
+	Nonce    []byte        `json:"nonce,omitempty"`
 }
 
-// Precondition inspects the current object (nil if none) inside the write
-// transaction and returns an error to abort the write.
+// User is an access key stored in the metadata store.
+type User struct {
+	AccessKey string `json:"ak"`
+	// SealedSecret is the secret key sealed with the server master key.
+	SealedSecret []byte    `json:"secret"`
+	Owner        string    `json:"owner"`
+	Admin        bool      `json:"admin,omitempty"`
+	Created      time.Time `json:"created"`
+}
+
+// Precondition inspects the current object (nil if none, or if the latest
+// version is a delete marker) inside the write transaction and returns an
+// error to abort the write.
 type Precondition func(current *Object) error
 
 // ListOptions controls ListObjects.
@@ -105,6 +181,27 @@ type ListResult struct {
 	Last string
 }
 
+// VersionListOptions controls ListVersions.
+type VersionListOptions struct {
+	Prefix    string
+	Delimiter string
+	// KeyMarker alone lists keys after it. With VersionIDMarker, listing
+	// resumes after that version of KeyMarker.
+	KeyMarker       string
+	VersionIDMarker string
+	MaxKeys         int
+}
+
+// VersionListResult is one page of ListVersions. Versions holds objects
+// and delete markers, ordered by key and then newest first.
+type VersionListResult struct {
+	Versions            []Object
+	CommonPrefixes      []string
+	Truncated           bool
+	NextKeyMarker       string
+	NextVersionIDMarker string
+}
+
 // UploadListOptions controls ListUploads.
 type UploadListOptions struct {
 	Prefix         string
@@ -123,25 +220,46 @@ type UploadListResult struct {
 	NextIDMarker   string
 }
 
+// DeleteResult describes what a DeleteObject call changed.
+type DeleteResult struct {
+	// Removed is the version that was permanently removed, if any. Its
+	// blobs are no longer referenced unless it was a delete marker.
+	Removed *Object
+	// Marker is the delete marker that was created, if any.
+	Marker *Object
+}
+
 // Store is the metadata store contract.
 type Store interface {
 	CreateBucket(b Bucket) error
 	GetBucket(name string) (Bucket, error)
 	ListBuckets() ([]Bucket, error)
-	// DeleteBucket fails with ErrBucketNotEmpty if it holds objects. Any
-	// in-progress multipart uploads are dropped, as S3 does, and their parts
-	// returned so the caller can free the blobs.
+	// UpdateBucket changes a bucket's configuration. Name, Owner and
+	// Created cannot be changed.
+	UpdateBucket(name string, fn func(b *Bucket) error) error
+	// DeleteBucket fails with ErrBucketNotEmpty if it holds any object
+	// version or delete marker. In-progress multipart uploads are dropped,
+	// as S3 does, and their parts returned so the caller can free the blobs.
 	DeleteBucket(name string) (abandoned []Part, err error)
 
-	GetObject(bucket, key string) (Object, error)
-	// PutObject writes obj, replacing any current object, and returns the
-	// replaced object so the caller can free its blobs.
-	PutObject(obj Object, cond Precondition) (replaced *Object, err error)
-	// DeleteObject removes the object and returns it, or nil if it was absent.
-	DeleteObject(bucket, key string, cond Precondition) (deleted *Object, err error)
-	// UpdateObject rewrites an object record in place, such as its tags.
-	UpdateObject(bucket, key string, fn func(o *Object) error) error
+	// GetObject returns a version of an object. An empty versionID means
+	// the latest version; if that is a delete marker, the error is a
+	// *DeleteMarkerError.
+	GetObject(bucket, key, versionID string) (Object, error)
+	// PutObject writes obj as the new latest version. The store assigns
+	// obj.VersionID from the bucket's versioning state. It returns the
+	// version that was overwritten and is no longer referenced, if any, so
+	// the caller can free its blobs.
+	PutObject(obj *Object, cond Precondition) (replaced *Object, err error)
+	// DeleteObject deletes the latest version (versionID == "") the way the
+	// bucket's versioning state says, or removes one version permanently.
+	DeleteObject(bucket, key, versionID string, cond Precondition) (DeleteResult, error)
+	// UpdateObject rewrites one version's record in place, such as its tags.
+	UpdateObject(bucket, key, versionID string, fn func(o *Object) error) error
+	// ListObjects lists latest versions that are not delete markers.
 	ListObjects(bucket string, opts ListOptions) (ListResult, error)
+	// ListVersions lists every version and delete marker.
+	ListVersions(bucket string, opts VersionListOptions) (VersionListResult, error)
 
 	CreateUpload(u Upload) error
 	GetUpload(bucket, key, id string) (Upload, error)
@@ -150,12 +268,17 @@ type Store interface {
 	// ListParts returns parts with Number > after, in order.
 	ListParts(bucket, key, id string, after, max int) (parts []Part, truncated bool, err error)
 	// CompleteUpload atomically checks that every part in used still matches
-	// the stored part, writes obj, and drops the upload. It returns the object
-	// it replaced and the stored parts that obj does not use.
-	CompleteUpload(bucket, key, id string, used []Part, obj Object, cond Precondition) (replaced *Object, unused []Part, err error)
+	// the stored part, writes obj as PutObject does, and drops the upload.
+	// It returns the version it replaced and the stored parts obj does not use.
+	CompleteUpload(bucket, key, id string, used []Part, obj *Object, cond Precondition) (replaced *Object, unused []Part, err error)
 	// AbortUpload drops the upload and returns all its parts.
 	AbortUpload(bucket, key, id string) ([]Part, error)
 	ListUploads(bucket string, opts UploadListOptions) (UploadListResult, error)
+
+	CreateUser(u User) error
+	GetUser(accessKey string) (User, error)
+	ListUsers() ([]User, error)
+	DeleteUser(accessKey string) error
 
 	Close() error
 }

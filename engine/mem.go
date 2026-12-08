@@ -72,3 +72,15 @@ func (m *Mem) Len() int {
 	defer m.mu.RUnlock()
 	return len(m.blobs)
 }
+
+// All returns a copy of every stored blob, for tests that inspect what
+// reached the engine.
+func (m *Mem) All() [][]byte {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([][]byte, 0, len(m.blobs))
+	for _, b := range m.blobs {
+		out = append(out, append([]byte(nil), b...))
+	}
+	return out
+}

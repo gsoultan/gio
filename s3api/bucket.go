@@ -35,19 +35,10 @@ func validBucketName(n string) bool {
 	return true
 }
 
-// bucketFor loads the bucket and checks the caller owns it.
-func (s *Server) bucketFor(req *request, name string) (meta.Bucket, error) {
-	b, err := s.Meta.GetBucket(name)
-	if err != nil {
-		return b, err
-	}
-	if b.Owner != req.auth.Creds.Owner {
-		return b, s3err.AccessDenied
-	}
-	return b, nil
-}
-
 func (s *Server) createBucket(w http.ResponseWriter, req *request) error {
+	if err := requireSigned(req); err != nil {
+		return err
+	}
 	if !validBucketName(req.bucket) {
 		return s3err.InvalidBucketName
 	}
@@ -59,7 +50,11 @@ func (s *Server) createBucket(w http.ResponseWriter, req *request) error {
 			return err
 		}
 	}
-	err := s.Meta.CreateBucket(meta.Bucket{Name: req.bucket, Owner: req.auth.Creds.Owner, Created: s.now()})
+	bk := meta.Bucket{Name: req.bucket, Owner: req.auth.Creds.Owner, Created: s.now()}
+	if req.Header.Get("X-Amz-Bucket-Object-Lock-Enabled") == "true" {
+		return s3err.NotImplemented.WithMessage("Object Lock is not implemented.")
+	}
+	err := s.Meta.CreateBucket(bk)
 	if errors.Is(err, meta.ErrBucketExists) {
 		if b, gerr := s.Meta.GetBucket(req.bucket); gerr == nil && b.Owner != req.auth.Creds.Owner {
 			return bucketAlreadyExists
@@ -75,7 +70,7 @@ func (s *Server) createBucket(w http.ResponseWriter, req *request) error {
 }
 
 func (s *Server) headBucket(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	if _, err := s.bucketFor(req, req.bucket, "", actListBucket); err != nil {
 		return err
 	}
 	w.Header().Set("X-Amz-Bucket-Region", s.region())
@@ -84,7 +79,7 @@ func (s *Server) headBucket(w http.ResponseWriter, req *request) error {
 }
 
 func (s *Server) deleteBucket(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	if _, err := s.bucketFor(req, req.bucket, "", actDeleteBucket); err != nil {
 		return err
 	}
 	abandoned, err := s.Meta.DeleteBucket(req.bucket)
@@ -99,6 +94,9 @@ func (s *Server) deleteBucket(w http.ResponseWriter, req *request) error {
 }
 
 func (s *Server) listBuckets(w http.ResponseWriter, req *request) error {
+	if err := requireSigned(req); err != nil {
+		return err
+	}
 	all, err := s.Meta.ListBuckets()
 	if err != nil {
 		return err
@@ -127,7 +125,7 @@ func (s *Server) listBuckets(w http.ResponseWriter, req *request) error {
 }
 
 func (s *Server) getBucketLocation(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	if _, err := s.bucketFor(req, req.bucket, "", actGetBucketLocation); err != nil {
 		return err
 	}
 	loc := s.region()
@@ -141,15 +139,49 @@ func (s *Server) getBucketLocation(w http.ResponseWriter, req *request) error {
 	}{Xmlns: xmlns, Value: loc})
 }
 
+type versioningXML struct {
+	XMLName   xml.Name `xml:"VersioningConfiguration"`
+	Xmlns     string   `xml:"xmlns,attr,omitempty"`
+	Status    string   `xml:"Status,omitempty"`
+	MfaDelete string   `xml:"MfaDelete,omitempty"`
+}
+
 func (s *Server) getBucketVersioning(w http.ResponseWriter, req *request) error {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	b, err := s.bucketFor(req, req.bucket, "", actGetBucketVersioning)
+	if err != nil {
 		return err
 	}
-	// Versioning is not implemented yet, so every bucket is unversioned.
-	return writeXML(w, http.StatusOK, struct {
-		XMLName xml.Name `xml:"VersioningConfiguration"`
-		Xmlns   string   `xml:"xmlns,attr"`
-	}{Xmlns: xmlns})
+	return writeXML(w, http.StatusOK, versioningXML{Xmlns: xmlns, Status: b.Versioning})
+}
+
+func (s *Server) putBucketVersioning(w http.ResponseWriter, req *request) error {
+	if _, err := s.bucketFor(req, req.bucket, "", actPutBucketVersioning); err != nil {
+		return err
+	}
+	body, err := bodyReader(req, req.auth.ContentLength)
+	if err != nil {
+		return err
+	}
+	var in versioningXML
+	if err := readXML(body, &in); err != nil {
+		return err
+	}
+	if in.MfaDelete == "Enabled" {
+		return s3err.NotImplemented.WithMessage("MFA Delete is not supported.")
+	}
+	switch in.Status {
+	case meta.VersioningEnabled, meta.VersioningSuspended:
+	default:
+		return s3err.MalformedXML
+	}
+	if err := s.Meta.UpdateBucket(req.bucket, func(b *meta.Bucket) error {
+		b.Versioning = in.Status
+		return nil
+	}); err != nil {
+		return err
+	}
+	w.WriteHeader(http.StatusOK)
+	return nil
 }
 
 type contentXML struct {
@@ -210,7 +242,7 @@ func urlEncodeKey(s string) string {
 }
 
 func (s *Server) listPage(req *request, after string, maxKeys int) (meta.ListResult, error) {
-	if _, err := s.bucketFor(req, req.bucket); err != nil {
+	if _, err := s.bucketFor(req, req.bucket, "", actListBucket); err != nil {
 		return meta.ListResult{}, err
 	}
 	return s.Meta.ListObjects(req.bucket, meta.ListOptions{
@@ -347,9 +379,6 @@ func (s *Server) listObjectsV1(w http.ResponseWriter, req *request) error {
 	return writeXML(w, http.StatusOK, out)
 }
 
-// listObjectVersions serves ListObjectVersions for unversioned buckets:
-// every object has exactly one version, "null". Clients and test suites
-// use this call to empty buckets, so it must work before versioning does.
 func (s *Server) listObjectVersions(w http.ResponseWriter, req *request) error {
 	q := req.query
 	enc, err := encoder(q)
@@ -360,35 +389,50 @@ func (s *Server) listObjectVersions(w http.ResponseWriter, req *request) error {
 	if err != nil {
 		return err
 	}
-	res, err := s.listPage(req, q.Get("key-marker"), maxKeys)
+	if _, err := s.bucketFor(req, req.bucket, "", actListBucketVersions); err != nil {
+		return err
+	}
+	if q.Get("version-id-marker") != "" && q.Get("key-marker") == "" {
+		return s3err.InvalidArgument.WithMessage("A version-id marker cannot be specified without a key marker.")
+	}
+	res, err := s.Meta.ListVersions(req.bucket, meta.VersionListOptions{
+		Prefix:          q.Get("prefix"),
+		Delimiter:       q.Get("delimiter"),
+		KeyMarker:       q.Get("key-marker"),
+		VersionIDMarker: q.Get("version-id-marker"),
+		MaxKeys:         maxKeys,
+	})
 	if err != nil {
 		return err
 	}
-	type versionXML struct {
+	// Versions and delete markers interleave in key order, so each entry
+	// names its own element.
+	type entryXML struct {
+		XMLName      xml.Name
 		Key          string `xml:"Key"`
 		VersionID    string `xml:"VersionId"`
 		IsLatest     bool   `xml:"IsLatest"`
 		LastModified string `xml:"LastModified"`
-		ETag         string `xml:"ETag"`
-		Size         int64  `xml:"Size"`
-		StorageClass string `xml:"StorageClass"`
+		ETag         string `xml:"ETag,omitempty"`
+		Size         *int64 `xml:"Size,omitempty"`
+		StorageClass string `xml:"StorageClass,omitempty"`
 		Owner        *owner `xml:"Owner"`
 	}
 	var out struct {
-		XMLName             xml.Name     `xml:"ListVersionsResult"`
-		Xmlns               string       `xml:"xmlns,attr"`
-		Name                string       `xml:"Name"`
-		Prefix              string       `xml:"Prefix"`
-		KeyMarker           string       `xml:"KeyMarker"`
-		VersionIDMarker     string       `xml:"VersionIdMarker"`
-		NextKeyMarker       string       `xml:"NextKeyMarker,omitempty"`
-		NextVersionIDMarker string       `xml:"NextVersionIdMarker,omitempty"`
-		MaxKeys             int          `xml:"MaxKeys"`
-		Delimiter           string       `xml:"Delimiter,omitempty"`
-		IsTruncated         bool         `xml:"IsTruncated"`
-		EncodingType        string       `xml:"EncodingType,omitempty"`
-		Versions            []versionXML `xml:"Version"`
-		CommonPrefixes      []prefixXML  `xml:"CommonPrefixes"`
+		XMLName             xml.Name    `xml:"ListVersionsResult"`
+		Xmlns               string      `xml:"xmlns,attr"`
+		Name                string      `xml:"Name"`
+		Prefix              string      `xml:"Prefix"`
+		KeyMarker           string      `xml:"KeyMarker"`
+		VersionIDMarker     string      `xml:"VersionIdMarker"`
+		NextKeyMarker       string      `xml:"NextKeyMarker,omitempty"`
+		NextVersionIDMarker string      `xml:"NextVersionIdMarker,omitempty"`
+		MaxKeys             int         `xml:"MaxKeys"`
+		Delimiter           string      `xml:"Delimiter,omitempty"`
+		IsTruncated         bool        `xml:"IsTruncated"`
+		EncodingType        string      `xml:"EncodingType,omitempty"`
+		Entries             []entryXML  `xml:",any"`
+		CommonPrefixes      []prefixXML `xml:"CommonPrefixes"`
 	}
 	out.Xmlns = xmlns
 	out.Name = req.bucket
@@ -400,11 +444,20 @@ func (s *Server) listObjectVersions(w http.ResponseWriter, req *request) error {
 	out.IsTruncated = res.Truncated
 	out.EncodingType = q.Get("encoding-type")
 	if res.Truncated {
-		out.NextKeyMarker = enc(res.Last)
-		out.NextVersionIDMarker = "null"
+		out.NextKeyMarker = enc(res.NextKeyMarker)
+		out.NextVersionIDMarker = res.NextVersionIDMarker
 	}
-	for _, o := range res.Objects {
-		out.Versions = append(out.Versions, versionXML{enc(o.Key), "null", true, isoTime(o.Modified), quoteETag(o.ETag), o.Size, "STANDARD", ownerOf(o.Owner)})
+	for _, o := range res.Versions {
+		e := entryXML{Key: enc(o.Key), VersionID: o.VersionID, IsLatest: o.IsLatest,
+			LastModified: isoTime(o.Modified), Owner: ownerOf(o.Owner)}
+		if o.DeleteMarker {
+			e.XMLName.Local = "DeleteMarker"
+		} else {
+			size := o.Size
+			e.XMLName.Local = "Version"
+			e.ETag, e.Size, e.StorageClass = quoteETag(o.ETag), &size, "STANDARD"
+		}
+		out.Entries = append(out.Entries, e)
 	}
 	out.CommonPrefixes = prefixes(res.CommonPrefixes, enc)
 	return writeXML(w, http.StatusOK, out)
