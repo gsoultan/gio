@@ -115,6 +115,29 @@ aws s3api put-object --bucket "$vbucket" --key tmp/scratch.txt --body "$work/sma
 aws s3api head-object --bucket "$vbucket" --key tmp/scratch.txt --query Expiration --output text | grep -q 'rule-id="tmp"'
 aws s3api delete-bucket-lifecycle --bucket "$vbucket"
 
+step "S3 Select over CSV and JSON lines"
+printf 'name,qty\napple,3\npear,10\nplum,7\n' > "$work/fruit.csv"
+aws s3 cp --only-show-errors "$work/fruit.csv" "s3://$vbucket/fruit.csv"
+aws s3api select-object-content --bucket "$vbucket" --key fruit.csv --expression-type SQL \
+  --expression "SELECT name FROM S3Object WHERE CAST(qty AS INT) > 5" \
+  --input-serialization '{"CSV":{"FileHeaderInfo":"USE"}}' --output-serialization '{"CSV":{}}' "$work/select.out"
+test "$(cat "$work/select.out")" = "$(printf 'pear\nplum')"
+printf '{"n":1}\n{"n":2}\n' > "$work/n.json"
+aws s3 cp --only-show-errors "$work/n.json" "s3://$vbucket/n.json"
+aws s3api select-object-content --bucket "$vbucket" --key n.json --expression-type SQL \
+  --expression "SELECT SUM(s.n) AS total FROM S3Object s" \
+  --input-serialization '{"JSON":{"Type":"LINES"}}' --output-serialization '{"JSON":{}}' "$work/select.json"
+grep -q '"total":3' "$work/select.json"
+
+step "STS temporary credentials"
+aws sts get-caller-identity --query Arn --output text | grep -q ':user/'
+creds="$(aws sts assume-role --role-arn arn:gio:iam::self:role/self --role-session-name smoke \
+  --duration-seconds 900 --query 'Credentials.[AccessKeyId,SecretAccessKey,SessionToken]' --output text)"
+read -r tmp_ak tmp_sk tmp_tok <<< "$creds"
+AWS_ACCESS_KEY_ID="$tmp_ak" AWS_SECRET_ACCESS_KEY="$tmp_sk" AWS_SESSION_TOKEN="$tmp_tok" \
+  aws s3 cp --only-show-errors "s3://$vbucket/fruit.csv" "$work/fruit.out"
+cmp "$work/fruit.csv" "$work/fruit.out"
+
 step "empty and remove the versioned bucket"
 for kind in Versions DeleteMarkers; do
   aws s3api list-object-versions --bucket "$vbucket" --output json \
@@ -124,5 +147,21 @@ for kind in Versions DeleteMarkers; do
   fi
 done
 aws s3 rb "s3://$vbucket"
+
+step "object lock"
+lbucket="$bucket-lock"
+aws s3api create-bucket --bucket "$lbucket" --object-lock-enabled-for-bucket > /dev/null
+aws s3api put-object-lock-configuration --bucket "$lbucket" --object-lock-configuration \
+  '{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"GOVERNANCE","Days":1}}}'
+lver="$(aws s3api put-object --bucket "$lbucket" --key held.txt --body "$work/small.txt" --query VersionId --output text)"
+aws s3api get-object-retention --bucket "$lbucket" --key held.txt --query Retention.Mode --output text | grep -q GOVERNANCE
+if aws s3api delete-object --bucket "$lbucket" --key held.txt --version-id "$lver" 2> /dev/null; then
+  echo "a locked version was deleted" >&2; exit 1
+fi
+aws s3api put-object-legal-hold --bucket "$lbucket" --key held.txt --legal-hold Status=ON
+aws s3api get-object-legal-hold --bucket "$lbucket" --key held.txt --query LegalHold.Status --output text | grep -q ON
+aws s3api put-object-legal-hold --bucket "$lbucket" --key held.txt --legal-hold Status=OFF
+aws s3api delete-object --bucket "$lbucket" --key held.txt --version-id "$lver" --bypass-governance-retention > /dev/null
+aws s3 rb "s3://$lbucket"
 
 printf '\nall aws CLI smoke checks passed\n'

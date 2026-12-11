@@ -253,7 +253,7 @@ func (s *Server) lifecycleKey(b meta.Bucket, rules []*lifecycle.Rule, versions [
 				continue
 			}
 			if t, ok := r.ExpiresAt(cur.Modified, day); ok && !now.Before(t) {
-				res, err := s.deleteVersion(b.Name, key, "", nil, meta.CauseLifecycle)
+				res, err := s.deleteVersion(b.Name, key, "", nil, s.lifecycleDelete())
 				if err != nil {
 					return err
 				}
@@ -285,7 +285,10 @@ func (s *Server) lifecycleKey(b meta.Bucket, rules []*lifecycle.Rule, versions [
 			if now.Before(lifecycle.After(since, n.NoncurrentDays, day)) {
 				continue
 			}
-			if _, err := s.deleteVersion(b.Name, key, v.VersionID, nil, meta.CauseLifecycle); err != nil {
+			if _, err := s.deleteVersion(b.Name, key, v.VersionID, nil, s.lifecycleDelete()); err != nil {
+				if errors.Is(err, errObjectLocked) {
+					break // Object Lock keeps it; try again on a later pass.
+				}
 				return err
 			}
 			st.NoncurrentGone++
@@ -305,7 +308,7 @@ func (s *Server) lifecycleKey(b meta.Bucket, rules []*lifecycle.Rule, versions [
 			expiredMarker := e.ExpiredObjectDeleteMarker != nil && *e.ExpiredObjectDeleteMarker
 			// A Days rule also cleans up expired delete markers, as in S3.
 			if expiredMarker || e.Days > 0 {
-				if _, err := s.deleteVersion(b.Name, key, cur.VersionID, nil, meta.CauseLifecycle); err != nil {
+				if _, err := s.deleteVersion(b.Name, key, cur.VersionID, nil, s.lifecycleDelete()); err != nil {
 					return err
 				}
 				st.MarkersRemoved++
@@ -314,6 +317,12 @@ func (s *Server) lifecycleKey(b meta.Bucket, rules []*lifecycle.Rule, versions [
 		}
 	}
 	return nil
+}
+
+// lifecycleDelete is how lifecycle rules delete: they never remove a
+// version that Object Lock protects.
+func (s *Server) lifecycleDelete() meta.DeleteOptions {
+	return meta.DeleteOptions{Cause: meta.CauseLifecycle, Guard: s.deleteGuard(false)}
 }
 
 // StartLifecycle runs RunLifecycle every interval until ctx ends.

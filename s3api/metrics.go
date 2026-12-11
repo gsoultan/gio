@@ -12,7 +12,10 @@ type serverMetrics struct {
 	requests *metrics.Counter
 	duration *metrics.Histogram
 	in, out  *metrics.Counter
+	fills    *metrics.Counter
 }
+
+func (m *serverMetrics) cacheFill(result string) { m.fills.Inc(result) }
 
 // Instrument registers the server's metrics in r: S3 requests by API and
 // status, latency, bytes in and out, and the change feed counters.
@@ -22,6 +25,7 @@ func (s *Server) Instrument(r *metrics.Registry) {
 		duration: r.Histogram("gio_s3_request_duration_seconds", "Time to serve S3 requests, by API.", metrics.DefBuckets, "api"),
 		in:       r.Counter("gio_s3_received_bytes_total", "Request body bytes received, by API.", "api"),
 		out:      r.Counter("gio_s3_sent_bytes_total", "Response body bytes sent, by API.", "api"),
+		fills:    r.Counter("gio_cache_fills_total", "Pull-through cache misses fetched from upstream, by result.", "result"),
 	}
 	r.CounterFunc("gio_feed_changes_total", "Change feed deliveries (events and replication), by result.",
 		func(emit func(float64, ...string)) {
@@ -53,7 +57,7 @@ func (s *Server) observe(req *request, rec *statusRecorder, start time.Time) {
 }
 
 var bucketSubresources = []string{"versioning", "policyStatus", "policy", "encryption", "lifecycle", "notification",
-	"replication", "uploads", "versions", "location", "delete", "tagging", "acl"}
+	"replication", "object-lock", "uploads", "versions", "location", "delete", "tagging", "acl"}
 
 // apiName is a short, bounded label for a request, such as
 // "PutObject" or "GetBucketLifecycle".
@@ -82,6 +86,8 @@ func apiName(req *request) string {
 					return "DeleteObjects"
 				case "location":
 					return "GetBucketLocation"
+				case "object-lock":
+					return verb + "ObjectLockConfiguration"
 				}
 				return verb + "Bucket" + string(sub[0]-32) + sub[1:]
 			}
@@ -110,6 +116,12 @@ func apiName(req *request) string {
 			return "AbortMultipartUpload"
 		}
 		return "ListParts"
+	case req.has("select"):
+		return "SelectObjectContent"
+	case req.has("retention"):
+		return verb + "ObjectRetention"
+	case req.has("legal-hold"):
+		return verb + "ObjectLegalHold"
 	case req.has("tagging"):
 		return verb + "ObjectTagging"
 	case req.has("acl"):

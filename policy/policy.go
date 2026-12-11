@@ -440,7 +440,14 @@ func invalid(format string, args ...any) error { return &Error{Msg: fmt.Sprintf(
 const MaxSize = 20 << 10
 
 // Parse parses and validates a bucket policy for bucket.
-func Parse(data []byte, bucket string) (*Policy, error) {
+func Parse(data []byte, bucket string) (*Policy, error) { return parse(data, bucket, false) }
+
+// ParseIdentity parses and validates an identity policy: a role's policy
+// or an STS session policy. It names no principal, and its resources can
+// be any bucket or object.
+func ParseIdentity(data []byte) (*Policy, error) { return parse(data, "", true) }
+
+func parse(data []byte, bucket string, identity bool) (*Policy, error) {
 	if len(data) > MaxSize {
 		return nil, invalid("Policies must be no larger than 20 KB")
 	}
@@ -470,7 +477,10 @@ func Parse(data []byte, bucket string) (*Policy, error) {
 		if st.Effect != "Allow" && st.Effect != "Deny" {
 			return nil, invalid("Invalid effect: %q", st.Effect)
 		}
-		if (st.Principal == nil) == (st.NotPrincipal == nil) {
+		switch {
+		case identity && (st.Principal != nil || st.NotPrincipal != nil):
+			return nil, invalid("Identity policies must not name a Principal")
+		case !identity && (st.Principal == nil) == (st.NotPrincipal == nil):
 			return nil, invalid("Statement must have exactly one of Principal or NotPrincipal")
 		}
 		if st.NotPrincipal != nil && st.Effect == "Allow" {
@@ -488,6 +498,9 @@ func Parse(data []byte, bucket string) (*Policy, error) {
 			}
 		}
 		for _, r := range append(append(Strings{}, st.Resource...), st.NotResource...) {
+			if identity && strings.HasPrefix(r, "arn:aws:s3:::") || r == "*" && identity {
+				continue
+			}
 			if !resourceInBucket(r, bucket) {
 				return nil, invalid("Policy has invalid resource: %s", r)
 			}

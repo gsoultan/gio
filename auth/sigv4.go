@@ -39,7 +39,35 @@ type Credentials struct {
 	Owner string
 	// Admin users can manage other users in the admin console.
 	Admin bool `json:",omitempty"`
+	// Session is set for temporary credentials issued by STS.
+	Session *Session `json:"-"`
 }
+
+// Session describes temporary credentials.
+type Session struct {
+	Expires time.Time
+	// Policies are identity policy documents (JSON) that all have to
+	// allow an action: the role's policy and any session policy.
+	Policies []string
+	// Role is the ARN of the role assumed, if any, and AssumedRole the
+	// ARN of this session of it.
+	Role, AssumedRole string
+	// Subject is the web identity's subject, for sessions from OIDC.
+	Subject string
+}
+
+// SessionOpener resolves temporary credentials from their session token.
+type SessionOpener interface {
+	// Open returns the credentials for accessKey that token carries, or
+	// an error such as ErrExpiredToken or ErrInvalidToken.
+	Open(accessKey, token string) (Credentials, error)
+}
+
+// Errors for session tokens.
+var (
+	ErrInvalidToken = &s3err.Error{Code: "InvalidToken", Status: http.StatusBadRequest, Message: "The provided token is malformed or otherwise invalid."}
+	ErrExpiredToken = &s3err.Error{Code: "ExpiredToken", Status: http.StatusBadRequest, Message: "The provided token has expired."}
+)
 
 // Store looks up credentials by access key.
 type Store interface {
@@ -57,9 +85,22 @@ func (s Static) Lookup(ak string) (Credentials, bool) {
 
 // Verifier checks SigV4 signatures.
 type Verifier struct {
-	Creds   Store
-	Now     func() time.Time
-	MaxSkew time.Duration
+	Creds Store
+	// Sessions opens temporary credentials. Without it, requests with a
+	// session token are refused.
+	Sessions SessionOpener
+	Now      func() time.Time
+	MaxSkew  time.Duration
+	// Service is the SigV4 service name requests must be signed for.
+	// Defaults to "s3".
+	Service string
+}
+
+func (v *Verifier) service() string {
+	if v.Service != "" {
+		return v.Service
+	}
+	return "s3"
 }
 
 // Result is what a verified request carries forward.
@@ -265,15 +306,31 @@ func (v *Verifier) verifyQuery(r *http.Request, q url.Values) (*Result, error) {
 
 // check rebuilds the canonical request and compares signatures.
 func (v *Verifier) check(r *http.Request, p parsedAuth, query url.Values, payloadHash string) (Credentials, []byte, error) {
-	if p.service != "s3" {
-		return Credentials{}, nil, s3err.AuthorizationHeaderMalformed.WithMessage("The authorization header is malformed; incorrect service \"" + p.service + "\". This endpoint belongs to \"s3\".")
+	if p.service != v.service() {
+		return Credentials{}, nil, s3err.AuthorizationHeaderMalformed.WithMessage("The authorization header is malformed; incorrect service \"" + p.service + "\". This endpoint belongs to \"" + v.service() + "\".")
 	}
 	if p.date != p.amzDate.Format(dateFormat) {
 		return Credentials{}, nil, s3err.AuthorizationHeaderMalformed.WithMessage("The authorization header is malformed; the credential date does not match the request date.")
 	}
-	creds, ok := v.Creds.Lookup(p.accessKey)
-	if !ok {
-		return Credentials{}, nil, s3err.InvalidAccessKeyID
+	var creds Credentials
+	if token := sessionToken(r, query); token != "" {
+		if v.Sessions == nil {
+			return Credentials{}, nil, ErrInvalidToken
+		}
+		c, err := v.Sessions.Open(p.accessKey, token)
+		if err != nil {
+			return Credentials{}, nil, err
+		}
+		if c.Session != nil && !v.now().Before(c.Session.Expires) {
+			return Credentials{}, nil, ErrExpiredToken
+		}
+		creds = c
+	} else {
+		c, ok := v.Creds.Lookup(p.accessKey)
+		if !ok {
+			return Credentials{}, nil, s3err.InvalidAccessKeyID
+		}
+		creds = c
 	}
 	hasHost := false
 	for _, h := range p.signedHeaders {
@@ -292,6 +349,15 @@ func (v *Verifier) check(r *http.Request, p parsedAuth, query url.Values, payloa
 		return Credentials{}, nil, s3err.SignatureDoesNotMatch
 	}
 	return creds, key, nil
+}
+
+// sessionToken returns the request's x-amz-security-token, from the
+// headers or, for presigned URLs, the query.
+func sessionToken(r *http.Request, query url.Values) string {
+	if t := r.Header.Get("X-Amz-Security-Token"); t != "" {
+		return t
+	}
+	return query.Get("X-Amz-Security-Token")
 }
 
 func canonicalRequest(r *http.Request, query url.Values, signed []string, payloadHash string) string {

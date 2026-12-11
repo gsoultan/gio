@@ -11,7 +11,7 @@ set -euo pipefail
 
 S3_TESTS_REF="${S3_TESTS_REF:-5b3987116eca0b4b8fa57d6b10f3db57bab196b6}"
 PORT="${PORT:-9124}"
-MIN_PASSED="${MIN_PASSED:-310}"
+MIN_PASSED="${MIN_PASSED:-345}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="${WORK:-$(mktemp -d)}"
 report="$root/s3-tests-report.txt"
@@ -93,7 +93,7 @@ trap 'kill $gio_pid 2>/dev/null || true' EXIT
 sleep 1
 
 # Not implemented yet; see the roadmap. Remove a marker when its feature lands.
-excluded="lifecycle_expiration or lifecycle_transition or object_lock or s3website or s3select \
+excluded="lifecycle_expiration or lifecycle_transition or s3website \
 or bucket_logging or bucket_logging_cleanup or storage_class or cloud_transition or cloud_restore \
 or appendobject or fails_on_aws or iam_account or iam_user or iam_role or iam_tenant or user_policy \
 or role_policy or group or group_policy or object_ownership or auth_aws2 or sns or s3control \
