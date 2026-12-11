@@ -233,6 +233,7 @@ func (s *Server) putObject(w http.ResponseWriter, req *request) error {
 		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
 		Segments: []meta.Segment{blob.segment()},
 	}
+	s.markReplication(req, b, obj)
 	replaced, err := s.Meta.PutObject(obj, cond)
 	if err != nil {
 		s.freeBlobs(blob.id)
@@ -253,6 +254,9 @@ func (s *Server) writeHeaders(w http.ResponseWriter, b meta.Bucket, o *meta.Obje
 	// versioning is suspended (the "null" version) carry no version id.
 	if b.Versioning != "" && o.VersionID != "" && o.VersionID != meta.NullVersion {
 		w.Header().Set("X-Amz-Version-Id", o.VersionID)
+	}
+	if o.Replication != "" {
+		w.Header().Set("X-Amz-Replication-Status", o.Replication)
 	}
 	sseHeaders(w, o.SSE)
 	if exp := s.expirationHeader(b, o); exp != "" {
@@ -526,8 +530,8 @@ func ifMatchCondition(im string) meta.Precondition {
 }
 
 // deleteVersion runs a delete and frees blobs nothing points at any more.
-func (s *Server) deleteVersion(bucket, key, versionID string, cond meta.Precondition) (meta.DeleteResult, error) {
-	res, err := s.Meta.DeleteObject(bucket, key, versionID, cond)
+func (s *Server) deleteVersion(bucket, key, versionID string, cond meta.Precondition, cause string) (meta.DeleteResult, error) {
+	res, err := s.Meta.DeleteObject(bucket, key, versionID, cond, cause)
 	if err != nil {
 		return res, err
 	}
@@ -542,7 +546,7 @@ func (s *Server) deleteObject(w http.ResponseWriter, req *request) error {
 	if _, err := s.bucketFor(req, req.bucket, req.key, versionedAction(req, actDeleteObject, actDeleteObjectVersion)); err != nil {
 		return err
 	}
-	res, err := s.deleteVersion(req.bucket, req.key, vid, ifMatchCondition(req.Header.Get("If-Match")))
+	res, err := s.deleteVersion(req.bucket, req.key, vid, ifMatchCondition(req.Header.Get("If-Match")), "")
 	if err != nil {
 		return err
 	}
@@ -613,7 +617,7 @@ func (s *Server) deleteObjects(w http.ResponseWriter, req *request) error {
 			continue
 		}
 		anyAllowed = true
-		res, err := s.deleteVersion(req.bucket, o.Key, o.VersionID, nil)
+		res, err := s.deleteVersion(req.bucket, o.Key, o.VersionID, nil, "")
 		if err != nil {
 			se, _ := toS3Error(err)
 			out.Errors = append(out.Errors, errorXML{o.Key, o.VersionID, se.Code, se.Message})
@@ -752,7 +756,9 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 		Modified: s.now(), Owner: b.Owner,
 		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
 		Segments: []meta.Segment{blob.segment()},
+		Event:    meta.EventCopy,
 	}
+	s.markReplication(req, b, obj)
 	replaced, err := s.Meta.PutObject(obj, cond)
 	if err != nil {
 		s.freeBlobs(blob.id)

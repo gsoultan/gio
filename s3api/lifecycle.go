@@ -253,7 +253,7 @@ func (s *Server) lifecycleKey(b meta.Bucket, rules []*lifecycle.Rule, versions [
 				continue
 			}
 			if t, ok := r.ExpiresAt(cur.Modified, day); ok && !now.Before(t) {
-				res, err := s.deleteVersion(b.Name, key, "", nil)
+				res, err := s.deleteVersion(b.Name, key, "", nil, meta.CauseLifecycle)
 				if err != nil {
 					return err
 				}
@@ -285,7 +285,7 @@ func (s *Server) lifecycleKey(b meta.Bucket, rules []*lifecycle.Rule, versions [
 			if now.Before(lifecycle.After(since, n.NoncurrentDays, day)) {
 				continue
 			}
-			if _, err := s.deleteVersion(b.Name, key, v.VersionID, nil); err != nil {
+			if _, err := s.deleteVersion(b.Name, key, v.VersionID, nil, meta.CauseLifecycle); err != nil {
 				return err
 			}
 			st.NoncurrentGone++
@@ -305,7 +305,7 @@ func (s *Server) lifecycleKey(b meta.Bucket, rules []*lifecycle.Rule, versions [
 			expiredMarker := e.ExpiredObjectDeleteMarker != nil && *e.ExpiredObjectDeleteMarker
 			// A Days rule also cleans up expired delete markers, as in S3.
 			if expiredMarker || e.Days > 0 {
-				if _, err := s.deleteVersion(b.Name, key, cur.VersionID, nil); err != nil {
+				if _, err := s.deleteVersion(b.Name, key, cur.VersionID, nil, meta.CauseLifecycle); err != nil {
 					return err
 				}
 				st.MarkersRemoved++
@@ -325,7 +325,16 @@ func (s *Server) StartLifecycle(ctx context.Context, interval time.Duration) {
 		t := time.NewTicker(interval)
 		defer t.Stop()
 		for {
+			if !s.leader() {
+				select {
+				case <-ctx.Done():
+					return
+				case <-t.C:
+				}
+				continue
+			}
 			st, err := s.RunLifecycle(ctx)
+			s.lifecycleActions.Add(int64(st.Expired + st.NoncurrentGone + st.MarkersRemoved + st.UploadsAborted))
 			if err != nil && ctx.Err() == nil {
 				s.log().Warn("lifecycle run failed", "err", err)
 			} else if st.Expired+st.NoncurrentGone+st.MarkersRemoved+st.UploadsAborted > 0 {

@@ -243,3 +243,11 @@ func (s *Server) deleteBucketEncryption(w http.ResponseWriter, req *request) err
 	w.WriteHeader(http.StatusNoContent)
 	return nil
 }
+
+// unsealS3 opens an SSE-S3 data key without a request, for background work.
+func (s *Server) unsealS3(rec *meta.SSE, bucket, key string) ([]byte, error) {
+	if rec.Algorithm != sseS3 || s.MasterKey == nil {
+		return nil, errNoMasterKey
+	}
+	return sse.Open(s.MasterKey, rec.SealedKey, keyAAD(bucket, key))
+}

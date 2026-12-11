@@ -7,11 +7,21 @@
 // pair on first start, stores it in the data directory and prints it.
 //
 // The admin console listens on --console-addr (:9001 by default).
+//
+// With --cluster and --node-id, the server joins a cluster: metadata is
+// replicated with Raft and object bytes are erasure coded across nodes.
+//
+//	gio cluster status --cluster cluster.json --node http://10.0.0.1:9000
+//	gio cluster add    --cluster cluster.json --node ... --id n4 --raft 10.0.0.4:9100 --url http://10.0.0.4:9000
+//	gio cluster remove --cluster cluster.json --node ... --id n2
 package main
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -28,9 +38,11 @@ import (
 	"time"
 
 	"github.com/gsoultan/gio/auth"
+	"github.com/gsoultan/gio/cluster"
 	"github.com/gsoultan/gio/console"
 	"github.com/gsoultan/gio/engine"
 	"github.com/gsoultan/gio/meta"
+	"github.com/gsoultan/gio/metrics"
 	"github.com/gsoultan/gio/s3api"
 	"github.com/gsoultan/gio/sse"
 	"github.com/gsoultan/gio/users"
@@ -40,11 +52,15 @@ import (
 var version = "dev"
 
 func main() {
-	if len(os.Args) < 2 || os.Args[1] != "server" {
-		fmt.Fprintln(os.Stderr, "usage: gio server [flags]\n\nRun 'gio server -h' for flags.")
+	if len(os.Args) < 2 || (os.Args[1] != "server" && os.Args[1] != "cluster") {
+		fmt.Fprintln(os.Stderr, "usage: gio server [flags]\n       gio cluster status|add|remove|heal [flags]\n\nRun 'gio server -h' for flags.")
 		os.Exit(2)
 	}
-	if err := runServer(os.Args[2:]); err != nil {
+	run := runServer
+	if os.Args[1] == "cluster" {
+		run = runCluster
+	}
+	if err := run(os.Args[2:]); err != nil {
 		fmt.Fprintln(os.Stderr, "gio:", err)
 		os.Exit(1)
 	}
@@ -64,7 +80,19 @@ func runServer(args []string) error {
 	masterKeyFile := fs.String("master-key-file", os.Getenv("GIO_MASTER_KEY_FILE"), "file holding the 32-byte encryption master key, raw or base64 (env GIO_MASTER_KEY_FILE); default <data>/master.key, created on first start")
 	consoleAddr := fs.String("console-addr", ":9001", "listen address for the admin console; empty disables it")
 	lifecycleEvery := fs.Duration("lifecycle-interval", time.Hour, "how often lifecycle rules run; 0 disables them")
+	targetsFile := fs.String("targets", "", "JSON file with webhook and replication targets that bucket configurations can name")
+	metricsAddr := fs.String("metrics-addr", "", "listen address for Prometheus metrics at /metrics; empty disables them")
+	metricsToken := fs.String("metrics-token", os.Getenv("GIO_METRICS_TOKEN"), "bearer token scrapers must send for /metrics (env GIO_METRICS_TOKEN); empty allows any scraper")
+	feedEvery := fs.Duration("feed-interval", 2*time.Second, "how often event notifications and replication are sent")
 	insecureSSEC := fs.Bool("insecure-ssec", false, "accept SSE-C customer keys over plain HTTP (only behind a TLS-terminating proxy)")
+	clusterFile := fs.String("cluster", "", "cluster file; runs this server as a cluster node")
+	nodeID := fs.String("node-id", "", "this node's id in the cluster file")
+	nodeRaft := fs.String("node-raft", "", "raft host:port of a node joining a cluster that is not in the cluster file")
+	nodeURL := fs.String("node-url", "", "S3 URL of a node joining a cluster that is not in the cluster file")
+	nodeConsole := fs.String("node-console", "", "console URL of a node joining a cluster that is not in the cluster file")
+	raftBind := fs.String("raft-bind", "", "address the Raft transport listens on; defaults to the node's raft address")
+	healEvery := fs.Duration("heal-interval", time.Hour, "how often the cluster leader checks and repairs every object's shards")
+	scrubEvery := fs.Duration("scrub-interval", 24*time.Hour, "how often each node verifies its shards' checksums; 0 disables")
 	verbose := fs.Bool("v", false, "log every request")
 	fs.Parse(args)
 
@@ -76,6 +104,15 @@ func runServer(args []string) error {
 
 	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
 		return err
+	}
+	if *clusterFile != "" {
+		// Every node must agree on the root key and the master key.
+		if *accessKey == "" || *secretKey == "" {
+			return errors.New("cluster mode needs --access-key and --secret-key (or GIO_ACCESS_KEY and GIO_SECRET_KEY), the same on every node")
+		}
+		if *masterKeyFile == "" {
+			return errors.New("cluster mode needs --master-key-file (or GIO_MASTER_KEY_FILE), the same key on every node")
+		}
 	}
 	creds, generated, err := loadCredentials(*dataDir, *accessKey, *secretKey)
 	if err != nil {
@@ -91,15 +128,46 @@ func runServer(args []string) error {
 	if err != nil {
 		return err
 	}
-	eng, err := engine.NewFS(filepath.Join(*dataDir, "engine"))
-	if err != nil {
-		return err
-	}
 	store, err := meta.OpenBolt(filepath.Join(*dataDir, "meta.db"), false)
 	if err != nil {
 		return fmt.Errorf("open metadata: %w", err)
 	}
 	defer store.Close()
+	var eng engine.Engine
+	var node *cluster.Node
+	if *clusterFile != "" {
+		cfg, err := cluster.LoadConfig(*clusterFile)
+		if err != nil {
+			return err
+		}
+		if *nodeID == "" {
+			return errors.New("--cluster needs --node-id")
+		}
+		var spec *cluster.NodeSpec
+		if *nodeRaft != "" || *nodeURL != "" {
+			spec = &cluster.NodeSpec{ID: *nodeID, Raft: *nodeRaft, URL: *nodeURL, Console: *nodeConsole}
+		}
+		scrub := *scrubEvery
+		if scrub == 0 {
+			scrub = -1
+		}
+		node, err = cluster.Start(cluster.Options{
+			Config: cfg, Self: *nodeID, Spec: spec, DataDir: *dataDir, RaftBind: *raftBind, Store: store,
+			Logger: logger, HealInterval: *healEvery, ScrubInterval: scrub,
+		})
+		if err != nil {
+			return err
+		}
+		defer node.Close()
+		eng = node.Engine
+		logger.Info("cluster node started", "node", *nodeID, "data", cfg.Data, "parity", cfg.Parity)
+	} else {
+		fsEng, err := engine.NewFS(filepath.Join(*dataDir, "engine"))
+		if err != nil {
+			return err
+		}
+		eng = fsEng
+	}
 
 	keys := &users.Store{Root: creds, File: fileUsers, Meta: store, MasterKey: masterKey}
 	srv := &s3api.Server{
@@ -111,15 +179,27 @@ func runServer(args []string) error {
 		MasterKey:         masterKey,
 		AllowInsecureSSEC: *insecureSSEC,
 	}
+	if node != nil {
+		srv.IsLeader = node.IsLeader
+	}
+	if *targetsFile != "" {
+		if srv.Targets, err = s3api.LoadTargets(*targetsFile); err != nil {
+			return err
+		}
+	}
 	for _, d := range strings.Split(*domains, ",") {
 		if d = strings.TrimSpace(d); d != "" {
 			srv.Domains = append(srv.Domains, d)
 		}
 	}
 
+	var s3Handler http.Handler = srv
+	if node != nil {
+		s3Handler = node.Handler("s3", srv)
+	}
 	httpSrv := &http.Server{
 		Addr:              *addr,
-		Handler:           srv,
+		Handler:           s3Handler,
 		ReadHeaderTimeout: 30 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 	}
@@ -134,9 +214,10 @@ func runServer(args []string) error {
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	srv.StartLifecycle(ctx, *lifecycleEvery)
+	srv.StartFeed(ctx, *feedEvery)
 
 	servers := []*http.Server{httpSrv}
-	errc := make(chan error, 2)
+	errc := make(chan error, 3)
 	serve := func(s *http.Server) {
 		if *tlsCert != "" {
 			errc <- s.ListenAndServeTLS(*tlsCert, *tlsKey)
@@ -154,11 +235,33 @@ func runServer(args []string) error {
 			S3: srv, Users: keys, Meta: store, Region: *region, Version: version,
 			Endpoint:      scheme + "://" + displayHost(*addr),
 			SecureCookies: *tlsCert != "", Logger: logger,
+			// Derived from the master key, so sessions survive restarts
+			// and work on every node of a cluster.
+			SessionKey: deriveKey(masterKey, "gio console session v1"),
 		}
-		consoleSrv := &http.Server{Addr: *consoleAddr, Handler: con, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
+		var conHandler http.Handler = con
+		if node != nil {
+			conHandler = node.Handler("console", con)
+		}
+		consoleSrv := &http.Server{Addr: *consoleAddr, Handler: conHandler, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
 		servers = append(servers, consoleSrv)
 		go serve(consoleSrv)
 		logger.Info("admin console", "url", scheme+"://"+displayHost(*consoleAddr))
+	}
+
+	if *metricsAddr != "" {
+		reg := metrics.New()
+		reg.RegisterRuntime(version)
+		srv.Instrument(reg)
+		if node != nil {
+			node.Instrument(reg)
+		}
+		mux := http.NewServeMux()
+		mux.Handle("GET /metrics", requireToken(*metricsToken, reg.Handler()))
+		metricsSrv := &http.Server{Addr: *metricsAddr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+		servers = append(servers, metricsSrv)
+		go serve(metricsSrv)
+		logger.Info("metrics", "addr", *metricsAddr, "token", *metricsToken != "")
 	}
 
 	sig := make(chan os.Signal, 1)
@@ -178,6 +281,73 @@ func runServer(args []string) error {
 		}
 	}
 	return nil
+}
+
+// requireToken rejects requests without "Authorization: Bearer <token>"
+// when token is set.
+func requireToken(token string, next http.Handler) http.Handler {
+	if token == "" {
+		return next
+	}
+	want := []byte("Bearer " + token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// deriveKey derives a purpose-specific key from the master key.
+func deriveKey(master []byte, purpose string) []byte {
+	m := hmac.New(sha256.New, master)
+	m.Write([]byte(purpose))
+	return m.Sum(nil)
+}
+
+// runCluster runs the "gio cluster" administration commands.
+func runCluster(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: gio cluster status|add|remove|heal --cluster FILE --node URL [--id ID --raft HOST:PORT --url URL]")
+	}
+	cmd := args[0]
+	fs := flag.NewFlagSet("cluster "+cmd, flag.ExitOnError)
+	file := fs.String("cluster", "", "cluster file")
+	nodeURL := fs.String("node", "http://localhost:9000", "S3 URL of any cluster node")
+	id := fs.String("id", "", "node id (add, remove)")
+	raftAddr := fs.String("raft", "", "raft host:port of the node to add")
+	url := fs.String("url", "", "S3 URL of the node to add")
+	consoleURL := fs.String("console", "", "console URL of the node to add")
+	fs.Parse(args[1:])
+	if *file == "" {
+		return errors.New("--cluster is required")
+	}
+	cfg, err := cluster.LoadConfig(*file)
+	if err != nil {
+		return err
+	}
+	a := &cluster.Admin{Config: cfg, URL: *nodeURL}
+	var out any
+	switch cmd {
+	case "status":
+		out, err = a.Status()
+	case "add":
+		out, err = a.Add(cluster.NodeSpec{ID: *id, Raft: *raftAddr, URL: *url, Console: *consoleURL})
+	case "remove":
+		out, err = a.Remove(*id)
+	case "heal":
+		err = a.Heal()
+		out = map[string]string{"heal": "started"}
+	default:
+		return fmt.Errorf("unknown cluster command %q", cmd)
+	}
+	if err != nil {
+		return err
+	}
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(out)
 }
 
 // displayHost turns a listen address into something a browser can open.

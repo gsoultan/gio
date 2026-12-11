@@ -50,7 +50,7 @@ func TestBucketLifecycle(t *testing.T) {
 	if _, err := s.DeleteBucket("b"); !errors.Is(err, ErrBucketNotEmpty) {
 		t.Fatalf("delete non-empty: %v", err)
 	}
-	if _, err := s.DeleteObject("b", "x", "", nil); err != nil {
+	if _, err := s.DeleteObject("b", "x", "", nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.CreateUpload(Upload{Bucket: "b", Key: "pending", ID: "u9"}); err != nil {
@@ -234,7 +234,7 @@ func TestVersioning(t *testing.T) {
 	}
 
 	// Delete without a version adds a marker and hides the key.
-	res, err := s.DeleteObject("b", "k", "", nil)
+	res, err := s.DeleteObject("b", "k", "", nil, "")
 	if err != nil || res.Marker == nil || res.Removed != nil {
 		t.Fatalf("delete: %+v %v", res, err)
 	}
@@ -255,14 +255,14 @@ func TestVersioning(t *testing.T) {
 	}
 
 	// Removing the marker brings v4 back.
-	if res2, err := s.DeleteObject("b", "k", res.Marker.VersionID, nil); err != nil || !res2.Removed.DeleteMarker {
+	if res2, err := s.DeleteObject("b", "k", res.Marker.VersionID, nil, ""); err != nil || !res2.Removed.DeleteMarker {
 		t.Fatalf("remove marker: %+v %v", res2, err)
 	}
 	if o, _ := s.GetObject("b", "k", ""); o.ETag != "4" {
 		t.Fatalf("after marker removal latest = %q", o.ETag)
 	}
 	// Removing the latest version promotes the next one.
-	if _, err := s.DeleteObject("b", "k", v4.VersionID, nil); err != nil {
+	if _, err := s.DeleteObject("b", "k", v4.VersionID, nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if o, _ := s.GetObject("b", "k", ""); o.ETag != "3" {
@@ -293,7 +293,7 @@ func TestVersioning(t *testing.T) {
 	if replaced, _ := s.PutObject(&Object{Bucket: "b", Key: "k", ETag: "5"}, nil); replaced == nil || replaced.ETag != "2" {
 		t.Fatalf("suspended put should replace old null version, got %+v", replaced)
 	}
-	res, _ = s.DeleteObject("b", "k", "", nil)
+	res, _ = s.DeleteObject("b", "k", "", nil, "")
 	if res.Marker == nil || res.Marker.VersionID != NullVersion || res.Removed == nil || res.Removed.ETag != "5" {
 		t.Fatalf("suspended delete: %+v", res)
 	}
@@ -330,7 +330,7 @@ func TestMigrateSchema1(t *testing.T) {
 	if err != nil || o.ETag != "e" {
 		t.Fatalf("migrated object: %+v %v", o, err)
 	}
-	if _, err := s.DeleteObject("b", "old", "", nil); err != nil {
+	if _, err := s.DeleteObject("b", "old", "", nil, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.DeleteBucket("b"); err != nil {

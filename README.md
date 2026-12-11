@@ -2,7 +2,7 @@
 
 gio is an S3-compatible object storage server written in Go. Point the aws CLI or any AWS SDK at it by changing only the endpoint URL.
 
-This is phase 2: a single-node server with object versioning, bucket policies, encryption at rest, lifecycle rules and a web admin console. Clustering and erasure coding come in a later phase.
+gio runs as a single server or as a cluster. It has object versioning, bucket policies, encryption at rest, lifecycle rules, bucket replication, event notifications, Prometheus metrics and a web admin console. A cluster keeps its metadata in Raft and spreads object data across nodes with erasure coding, so it survives the loss of a node without losing data.
 
 ## Quick start
 
@@ -46,7 +46,15 @@ client := s3.New(s3.Options{
 | `--master-key-file` | `<data>/master.key` | 32-byte encryption master key, raw or base64. Also `GIO_MASTER_KEY_FILE` |
 | `--lifecycle-interval` | `1h` | How often lifecycle rules run; `0` disables them |
 | `--insecure-ssec` | off | Accept SSE-C keys over plain HTTP, for use behind a TLS-terminating proxy |
-| `--tls-cert`, `--tls-key` | | Serve HTTPS, for the S3 API and the console |
+| `--targets` | | JSON file of webhook and replication targets, see [Event notifications](#event-notifications) |
+| `--feed-interval` | `2s` | How often events and replication are sent |
+| `--metrics-addr` | | Listen address for Prometheus metrics at `/metrics`; empty disables them |
+| `--metrics-token` | | Bearer token scrapers must send. Also `GIO_METRICS_TOKEN` |
+| `--cluster` | | Cluster file; runs this server as a cluster node, see [Cluster](#cluster) |
+| `--node-id` | | This node's id in the cluster file |
+| `--heal-interval` | `1h` | How often the cluster leader checks every object's shards |
+| `--scrub-interval` | `24h` | How often each node verifies its shard checksums; `0` disables |
+| `--tls-cert`, `--tls-key` | | Serve HTTPS, for the S3 API, the console and metrics |
 | `-v` | off | Log every request |
 
 ## Supported S3 API
@@ -58,6 +66,7 @@ client := s3.New(s3.Options{
 | Versioning | Get/PutBucketVersioning, ListObjectVersions, `versionId` on GetObject, HeadObject, DeleteObject, DeleteObjects, CopyObject, UploadPartCopy and tagging, delete markers, suspended versioning |
 | Bucket policies | Get/Put/DeleteBucketPolicy, GetBucketPolicyStatus, anonymous access through policies |
 | Encryption | SSE-S3 (`AES256`) and SSE-C on PutObject, GetObject, HeadObject, CopyObject and multipart uploads; Get/Put/DeleteBucketEncryption for a bucket default |
+| Events and replication | Get/PutBucketNotificationConfiguration (queue configurations sent to webhooks), Get/Put/DeleteBucketReplication, `x-amz-replication-status` |
 | Lifecycle | Get/Put/DeleteBucketLifecycleConfiguration with Expiration, NoncurrentVersionExpiration, ExpiredObjectDeleteMarker and AbortIncompleteMultipartUpload; `x-amz-expiration` on reads and writes |
 | Objects | PutObject, GetObject, HeadObject, DeleteObject, DeleteObjects, CopyObject, Get/Put/DeleteObjectTagging, GetObjectAcl (owner only) |
 | Multipart | CreateMultipartUpload, UploadPart, UploadPartCopy, CompleteMultipartUpload, AbortMultipartUpload, ListParts, ListMultipartUploads |
@@ -92,6 +101,97 @@ As in S3, SSE-C requests must use HTTPS. Behind a proxy that terminates TLS, pas
 
 gio checks every bucket's lifecycle rules once an hour (`--lifecycle-interval`). Day counts work as in S3: an object written at 15:30 with `Days=1` expires at midnight UTC after one full day. Expiring the current version of a versioned object adds a delete marker; noncurrent versions are counted from the moment the next version replaced them.
 
+## Event notifications
+
+gio posts S3 event notification JSON to webhooks. Operators list the webhooks in a targets file passed with `--targets`, and bucket owners subscribe to them with a normal notification configuration whose queue ARN is `arn:gio:sqs:<region>:<webhook id>:webhook`:
+
+```json
+{
+  "webhooks": [{"id": "audit", "url": "https://hooks.example.com/s3", "authToken": "optional bearer token"}],
+  "replication": [{"id": "dr", "endpoint": "https://dr.example.com:9000", "accessKey": "...", "secretKey": "...", "pathStyle": true}]
+}
+```
+
+```sh
+aws s3api put-bucket-notification-configuration --bucket photos --notification-configuration '{
+  "QueueConfigurations": [{"QueueArn": "arn:gio:sqs:us-east-1:audit:webhook",
+    "Events": ["s3:ObjectCreated:*", "s3:ObjectRemoved:*"],
+    "Filter": {"Key": {"FilterRules": [{"Name": "prefix", "Value": "raw/"}]}}}]}'
+```
+
+Supported events are `s3:ObjectCreated:*` (Put, Post, Copy, CompleteMultipartUpload), `s3:ObjectRemoved:*` (Delete, DeleteMarkerCreated) and `s3:LifecycleExpiration:*`, with prefix and suffix filters.
+
+Every change is written to a change log in the same metadata transaction as the change itself, and a sender works through the log from a saved cursor. So events are delivered at least once, in order, even across restarts and cluster leader changes; receivers should use the `sequencer` to drop duplicates. A webhook that keeps failing is retried with backoff and an event is dropped after 10 attempts, which shows in the logs and the `gio_feed_changes_total{result="dropped"}` metric.
+
+## Bucket replication
+
+A bucket with versioning enabled can copy every new version to a bucket on another S3 endpoint, gio or not. Name a target from the targets file in the rule's destination as `arn:gio:replication::<target id>:<bucket>`; with exactly one target, `arn:aws:s3:::<bucket>` works too:
+
+```sh
+aws s3api put-bucket-replication --bucket photos --replication-configuration '{
+  "Role": "", "Rules": [{"ID": "all", "Status": "Enabled", "Priority": 1, "Filter": {"Prefix": ""},
+    "DeleteMarkerReplication": {"Status": "Enabled"},
+    "Destination": {"Bucket": "arn:gio:replication::dr:photos"}}]}'
+```
+
+New versions show `x-amz-replication-status: PENDING` until they are copied, then `COMPLETED`; the copy on the other side shows `REPLICA` and is not replicated back, so two sites can replicate to each other. Rules filter by prefix and tags and can replicate delete markers. Content type, user metadata and tags are copied, and SSE-S3 objects are decrypted and stored encrypted on the other side. SSE-C objects cannot be replicated, because gio does not keep the customer's key, and are marked `FAILED`, as are versions that still fail after 8 attempts. Objects written before the rule was set are not copied.
+
+## Cluster
+
+A cluster is three or more `gio server` processes that share a cluster file:
+
+```json
+{
+  "secret": "at least 32 random characters, the same on every node",
+  "data": 4, "parity": 2,
+  "nodes": [
+    {"id": "n1", "raft": "10.0.0.1:9100", "url": "http://10.0.0.1:9000", "console": "http://10.0.0.1:9001"},
+    {"id": "n2", "raft": "10.0.0.2:9100", "url": "http://10.0.0.2:9000"},
+    {"id": "n3", "raft": "10.0.0.3:9100", "url": "http://10.0.0.3:9000"}
+  ]
+}
+```
+
+```sh
+gio server --cluster cluster.json --node-id n1 --data /srv/gio \
+  --access-key ... --secret-key ... --master-key-file /etc/gio/master.key
+```
+
+Every node needs the same root keys and master key. Clients can talk to any node.
+
+- **Metadata** (buckets, versions, uploads, users, configuration) is replicated with Raft. Followers forward S3 and console requests to the leader, which runs the transaction and replicates it. A cluster keeps working while a majority of nodes is up.
+- **Object data** is split into 1 MiB blocks and erasure coded into `data + parity` shards (default 4+2), each with a CRC32C checksum per chunk. Shards are spread over the nodes by rendezvous hashing; with fewer nodes than shards, the layout shrinks so that losing one node never loses data. Objects up to 128 KiB are mirrored to three nodes instead. A read needs any `data` shards and rebuilds the rest on the fly.
+- **Healing.** The leader checks every object's shards every `--heal-interval` and after membership changes. It rebuilds missing or corrupt shards, moves shards to where they belong after nodes are added or removed, and deletes shards nothing references. Each node verifies its own shards' checksums every `--scrub-interval` and sets corrupt ones aside for the healer.
+- Internal traffic between nodes is signed with the cluster secret, and the Raft transport authenticates connections with it. Use TLS (`--tls-cert`) or a private network between nodes, because shard data is sent in the clear otherwise.
+
+Administer the cluster from any node:
+
+```sh
+gio cluster status --cluster cluster.json --node http://10.0.0.1:9000
+gio cluster add    --cluster cluster.json --node http://10.0.0.1:9000 --id n4 --raft 10.0.0.4:9100 --url http://10.0.0.4:9000
+gio cluster remove --cluster cluster.json --node http://10.0.0.1:9000 --id n2   # drains n2, then removes it
+gio cluster heal   --cluster cluster.json --node http://10.0.0.1:9000
+```
+
+Start a new node with `--node-id n4 --node-raft 10.0.0.4:9100 --node-url http://10.0.0.4:9000` before adding it. Removing a node first drains it: it stays readable while the healer moves its shards away, and leaves once nothing depends on it.
+
+## Metrics
+
+With `--metrics-addr`, gio serves Prometheus metrics at `/metrics`:
+
+| Metric | Meaning |
+| --- | --- |
+| `gio_s3_requests_total{api,code}` | S3 requests by API name (such as `PutObject`) and HTTP status |
+| `gio_s3_request_duration_seconds{api}` | Request latency histogram |
+| `gio_s3_received_bytes_total{api}`, `gio_s3_sent_bytes_total{api}` | Body bytes in and out |
+| `gio_feed_changes_total{result}` | Event and replication deliveries: delivered, retried, dropped |
+| `gio_lifecycle_actions_total` | Versions expired and uploads aborted by lifecycle rules |
+| `gio_cluster_leader`, `gio_cluster_members{state}` | Whether this node leads, and members by state |
+| `gio_raft_applied_index`, `gio_raft_term` | Raft progress |
+| `gio_heal_passes_total`, `gio_heal_shards_total{action}`, `gio_heal_last_pass{kind}` | Healer work; alert on `gio_heal_last_pass{kind="missing"} > 0` or `{kind="failed"} > 0` |
+| `gio_scrub_corrupt_shards_total` | Corrupt shards found by the scrubber |
+| `gio_build_info`, `go_goroutines`, `go_memstats_heap_alloc_bytes`, `process_start_time_seconds` | Process |
+
 ## Admin console
 
 The console runs on its own port (`--console-addr`, default `:9001`). Users sign in with an access key and secret key, and can:
@@ -108,6 +208,8 @@ Bucket and object actions in the console go through the same S3 handlers as SDK 
 
 ## Design
 
+A single server:
+
 ```
 S3 clients ──► s3api (HTTP router, SigV4, policies, handlers) ──► meta (bbolt)   buckets, versions, uploads, users
 browser ─────► console (sessions, admin API) ──┘             └──► engine (disk)  object bytes, by blob id
@@ -120,20 +222,27 @@ browser ─────► console (sessions, admin API) ──┘             �
 - `s3api` writes the blob first and then commits the metadata record in one transaction. A crash can leave an unreferenced blob behind, but never a key pointing at missing bytes. Conditional writes are checked inside that transaction, so they are atomic.
 - Completing a multipart upload writes a manifest of the part blobs. No bytes are copied, however large the object.
 
+In a cluster, `meta` sends each write transaction through Raft: the leader records the transaction's changes, and every node applies the same changes to its own bbolt file, skipping any it has already applied, so a restart that replays the log is harmless. `engine` becomes `engine/erasure` over `cluster`, which stores shards in each node's data directory and moves them between nodes over HTTP.
+
 ## Testing
 
 ```sh
 go test -race ./...                 # unit tests and AWS SDK for Go v2 end-to-end tests
 scripts/smoke-awscli.sh             # aws CLI against a running server (see the script header)
 scripts/s3-tests.sh                 # Ceph s3-tests conformance suite, writes s3-tests-report.txt
+scripts/cluster-test.sh             # three-node cluster: kill -9 nodes, check that no data is lost
+scripts/crash-test.sh               # kill -9 a server during writes, check every object reads back
 ```
 
-CI runs all three on every pull request. The s3-tests job fails if fewer than MIN_PASSED tests pass (see `scripts/s3-tests.sh`), so regressions show up while unimplemented features are still expected to fail.
+CI runs all of them on every pull request. The s3-tests job fails if fewer than MIN_PASSED tests pass (see `scripts/s3-tests.sh`), so regressions show up while unimplemented features are still expected to fail.
 
 ## Known limits
 
-- Single node, no erasure coding or replication.
+- Cluster membership changes one node at a time, and the erasure layout (data and parity counts) is fixed when the cluster is created.
+- In a cluster every metadata write goes through the leader, so write throughput is bounded by one node's bbolt.
+- Replication copies new versions only, to one destination per rule, and does not replicate deletes of specific versions.
+- Notifications go to webhooks only, not to SQS, SNS or Lambda.
 - No ACL changes, CORS, browser POST uploads, Object Lock, SSE-KMS or lifecycle transitions.
-- Blobs left by a crash between the blob write and the metadata commit are not yet garbage-collected.
+- On a single server, blobs left by a crash between the blob write and the metadata commit are not yet garbage-collected. In a cluster, the healer removes them.
 - An object overwritten while another client is still downloading it can cut that download short, because the old blob is freed right away.
 - SigV2 is not supported. aws CLI v1 users need `s3 = signature_version = s3v4` in their config for presigned URLs.

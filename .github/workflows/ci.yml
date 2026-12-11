@@ -68,3 +68,27 @@ jobs:
         with:
           name: s3-tests-report
           path: s3-tests-report.txt
+
+  cluster:
+    # Phase 3 exit gate: a three-node cluster loses a node (twice) and
+    # loses no data.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: cluster test
+        run: KEEP=1 scripts/cluster-test.sh
+
+  crash:
+    # kill -9 during single-part and multipart writes, then check every
+    # object reads back whole.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: crash test
+        run: ROUNDS=12 scripts/crash-test.sh

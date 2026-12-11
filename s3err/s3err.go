@@ -35,6 +35,8 @@ var (
 	EntityTooSmall                    = def("EntityTooSmall", http.StatusBadRequest, "Your proposed upload is smaller than the minimum allowed object size.")
 	ExpiredToken                      = def("AccessDenied", http.StatusForbidden, "Request has expired.")
 	IncompleteBody                    = def("IncompleteBody", http.StatusBadRequest, "You did not provide the number of bytes specified by the Content-Length HTTP header.")
+	ReplicationConfigurationNotFound  = def("ReplicationConfigurationNotFoundError", http.StatusNotFound, "The replication configuration was not found.")
+	ServiceUnavailable                = def("ServiceUnavailable", http.StatusServiceUnavailable, "The cluster is electing a leader. Please retry.")
 	InternalError                     = def("InternalError", http.StatusInternalServerError, "We encountered an internal error. Please try again.")
 	InvalidAccessKeyID                = def("InvalidAccessKeyId", http.StatusForbidden, "The AWS access key ID you provided does not exist in our records.")
 	InvalidArgument                   = def("InvalidArgument", http.StatusBadRequest, "Invalid argument.")
