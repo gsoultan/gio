@@ -215,6 +215,10 @@ func (s *Server) putObject(w http.ResponseWriter, req *request) error {
 	if err != nil {
 		return err
 	}
+	lock, err := s.lockFor(req, b, req.key)
+	if err != nil {
+		return err
+	}
 	enc, dataKey, err := s.newEncryption(req, b, req.key)
 	if err != nil {
 		return err
@@ -231,7 +235,7 @@ func (s *Server) putObject(w http.ResponseWriter, req *request) error {
 		Bucket: req.bucket, Key: req.key, Size: blob.size, ETag: engine.MD5Hex(blob.md5),
 		Modified: s.now(), Owner: b.Owner,
 		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
-		Segments: []meta.Segment{blob.segment()},
+		Segments: []meta.Segment{blob.segment()}, Lock: lock,
 	}
 	s.markReplication(req, b, obj)
 	replaced, err := s.Meta.PutObject(obj, cond)
@@ -433,6 +437,11 @@ func (s *Server) getObject(w http.ResponseWriter, req *request, head bool) error
 		return err
 	}
 	o, err := s.loadObject(w, req, req.bucket, req.key, vid)
+	if err != nil && isCacheMiss(w, req, err) {
+		if err = s.cacheFill(req.Context(), req, b); err == nil {
+			o, err = s.loadObject(w, req, req.bucket, req.key, vid)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -488,6 +497,7 @@ func (s *Server) getObject(w http.ResponseWriter, req *request, head bool) error
 		w.Header().Set("X-Amz-Version-Id", o.VersionID)
 	}
 	s.writeHeaders(w, b, &o)
+	lockHeaders(w, o.Lock)
 	for param, header := range responseOverrides {
 		if v := req.query.Get(param); v != "" {
 			w.Header().Set(header, v)
@@ -530,8 +540,8 @@ func ifMatchCondition(im string) meta.Precondition {
 }
 
 // deleteVersion runs a delete and frees blobs nothing points at any more.
-func (s *Server) deleteVersion(bucket, key, versionID string, cond meta.Precondition, cause string) (meta.DeleteResult, error) {
-	res, err := s.Meta.DeleteObject(bucket, key, versionID, cond, cause)
+func (s *Server) deleteVersion(bucket, key, versionID string, cond meta.Precondition, opts meta.DeleteOptions) (meta.DeleteResult, error) {
+	res, err := s.Meta.DeleteObject(bucket, key, versionID, cond, opts)
 	if err != nil {
 		return res, err
 	}
@@ -543,10 +553,12 @@ func (s *Server) deleteVersion(bucket, key, versionID string, cond meta.Precondi
 
 func (s *Server) deleteObject(w http.ResponseWriter, req *request) error {
 	vid := req.query.Get("versionId")
-	if _, err := s.bucketFor(req, req.bucket, req.key, versionedAction(req, actDeleteObject, actDeleteObjectVersion)); err != nil {
+	b, err := s.bucketFor(req, req.bucket, req.key, versionedAction(req, actDeleteObject, actDeleteObjectVersion))
+	if err != nil {
 		return err
 	}
-	res, err := s.deleteVersion(req.bucket, req.key, vid, ifMatchCondition(req.Header.Get("If-Match")), "")
+	res, err := s.deleteVersion(req.bucket, req.key, vid, ifMatchCondition(req.Header.Get("If-Match")),
+		meta.DeleteOptions{Guard: s.deleteGuard(s.bypassGovernance(req, b, req.key))})
 	if err != nil {
 		return err
 	}
@@ -617,7 +629,8 @@ func (s *Server) deleteObjects(w http.ResponseWriter, req *request) error {
 			continue
 		}
 		anyAllowed = true
-		res, err := s.deleteVersion(req.bucket, o.Key, o.VersionID, nil, "")
+		res, err := s.deleteVersion(req.bucket, o.Key, o.VersionID, nil,
+			meta.DeleteOptions{Guard: s.deleteGuard(s.bypassGovernance(req, b, o.Key))})
 		if err != nil {
 			se, _ := toS3Error(err)
 			out.Errors = append(out.Errors, errorXML{o.Key, o.VersionID, se.Code, se.Message})
@@ -737,6 +750,10 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 	if err != nil {
 		return err
 	}
+	lock, err := s.lockFor(req, b, req.key)
+	if err != nil {
+		return err
+	}
 	enc, dataKey, err := s.newEncryption(req, b, req.key)
 	if err != nil {
 		return err
@@ -756,7 +773,7 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 		Modified: s.now(), Owner: b.Owner,
 		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
 		Segments: []meta.Segment{blob.segment()},
-		Event:    meta.EventCopy,
+		Event:    meta.EventCopy, Lock: lock,
 	}
 	s.markReplication(req, b, obj)
 	replaced, err := s.Meta.PutObject(obj, cond)

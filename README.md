@@ -2,7 +2,7 @@
 
 gio is an S3-compatible object storage server written in Go. Point the aws CLI or any AWS SDK at it by changing only the endpoint URL.
 
-gio runs as a single server or as a cluster. It has object versioning, bucket policies, encryption at rest, lifecycle rules, bucket replication, event notifications, Prometheus metrics and a web admin console. A cluster keeps its metadata in Raft and spreads object data across nodes with erasure coding, so it survives the loss of a node without losing data.
+gio runs as a single server or as a cluster. It has object versioning, Object Lock, bucket policies, temporary credentials through STS with OIDC login, encryption at rest, lifecycle rules, S3 Select, bucket replication, pull-through cache buckets, event notifications, Prometheus metrics and a web admin console. A cluster keeps its metadata in Raft and spreads object data across nodes with erasure coding, so it survives the loss of a node without losing data.
 
 ## Quick start
 
@@ -46,7 +46,8 @@ client := s3.New(s3.Options{
 | `--master-key-file` | `<data>/master.key` | 32-byte encryption master key, raw or base64. Also `GIO_MASTER_KEY_FILE` |
 | `--lifecycle-interval` | `1h` | How often lifecycle rules run; `0` disables them |
 | `--insecure-ssec` | off | Accept SSE-C keys over plain HTTP, for use behind a TLS-terminating proxy |
-| `--targets` | | JSON file of webhook and replication targets, see [Event notifications](#event-notifications) |
+| `--targets` | | JSON file of webhook, replication and cache targets, see [Event notifications](#event-notifications) and [Pull-through cache](#pull-through-cache) |
+| `--sts-config` | | JSON file of STS roles and OIDC providers, see [Temporary credentials](#temporary-credentials-sts-and-oidc) |
 | `--feed-interval` | `2s` | How often events and replication are sent |
 | `--metrics-addr` | | Listen address for Prometheus metrics at `/metrics`; empty disables them |
 | `--metrics-token` | | Bearer token scrapers must send. Also `GIO_METRICS_TOKEN` |
@@ -69,13 +70,16 @@ client := s3.New(s3.Options{
 | Events and replication | Get/PutBucketNotificationConfiguration (queue configurations sent to webhooks), Get/Put/DeleteBucketReplication, `x-amz-replication-status` |
 | Lifecycle | Get/Put/DeleteBucketLifecycleConfiguration with Expiration, NoncurrentVersionExpiration, ExpiredObjectDeleteMarker and AbortIncompleteMultipartUpload; `x-amz-expiration` on reads and writes |
 | Objects | PutObject, GetObject, HeadObject, DeleteObject, DeleteObjects, CopyObject, Get/Put/DeleteObjectTagging, GetObjectAcl (owner only) |
+| Object Lock | Get/PutObjectLockConfiguration, Get/PutObjectRetention, Get/PutObjectLegalHold, `x-amz-object-lock-*` headers on writes, `x-amz-bypass-governance-retention` |
+| S3 Select | SelectObjectContent over CSV and JSON (document or lines), GZIP and BZIP2 input, CSV or JSON output, scan ranges |
+| STS | AssumeRole, AssumeRoleWithWebIdentity, GetCallerIdentity; `x-amz-security-token` on S3 requests |
 | Multipart | CreateMultipartUpload, UploadPart, UploadPartCopy, CompleteMultipartUpload, AbortMultipartUpload, ListParts, ListMultipartUploads |
 | Reads | Range, partNumber, If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since, response-* overrides |
 | Conditional writes | `If-None-Match: *` (create only if absent) and `If-Match` (compare-and-swap) on PutObject, CopyObject and CompleteMultipartUpload |
 | Auth | SigV4 header auth, presigned URLs, streaming signed chunks, signed and unsigned trailers |
 | Integrity | Content-MD5 and x-amz-checksum-crc32, crc32c, crc64nvme, sha1, sha256, in headers or trailers |
 
-Anything else returns `501 NotImplemented` with a normal S3 XML error body. That includes SSE-KMS, lifecycle transitions (gio has one storage class), Object Lock, ACL changes, CORS and website hosting.
+Anything else returns `501 NotImplemented` with a normal S3 XML error body. That includes SSE-KMS, lifecycle transitions (gio has one storage class), ACL changes, CORS and website hosting.
 
 ## Versioning
 
@@ -83,11 +87,51 @@ Enable it per bucket with `aws s3api put-bucket-versioning --bucket b --versioni
 
 Buckets created before phase 2 keep working: on first start the metadata store is migrated and every existing object becomes its key's `null` version.
 
+## Object Lock
+
+Create a bucket with `--object-lock-enabled-for-bucket` to use Object Lock; versioning is turned on and cannot be suspended. Each version can carry a retention period and a legal hold, set on upload with the `x-amz-object-lock-*` headers, later with PutObjectRetention and PutObjectLegalHold, or from the bucket's default retention:
+
+```sh
+aws s3api create-bucket --bucket records --object-lock-enabled-for-bucket
+aws s3api put-object-lock-configuration --bucket records --object-lock-configuration \
+  '{"ObjectLockEnabled":"Enabled","Rule":{"DefaultRetention":{"Mode":"COMPLIANCE","Years":7}}}'
+```
+
+A locked version cannot be deleted or overwritten in place, by anyone, until its retention date passes and its legal hold is off. A plain delete still adds a delete marker, as in S3. In `COMPLIANCE` mode the date can only move later. In `GOVERNANCE` mode a caller with `s3:BypassGovernanceRetention` (the bucket owner, or a user a policy allows) can shorten or remove it by sending `x-amz-bypass-governance-retention: true`. Lifecycle rules skip locked versions. Setting a retention needs `s3:PutObjectRetention` and a legal hold `s3:PutObjectLegalHold`, so a policy can give uploaders one without the other.
+
 ## Bucket policies
 
 Bucket policies use the S3 JSON format. The bucket owner can do anything a policy does not explicitly deny, except that the owner can always read, change and remove the policy itself. Other users and anonymous callers need an `Allow`. gio evaluates `Principal` and `NotPrincipal`, `Action` and `NotAction`, `Resource` and `NotResource`, and conditions with the String, Numeric, Date, Bool, IpAddress, Arn and Null operators, including `...IfExists` and `ForAnyValue:`/`ForAllValues:`. Condition keys include `aws:SourceIp`, `aws:SecureTransport`, `aws:UserAgent`, `aws:Referer`, `aws:username`, `aws:PrincipalType`, `s3:prefix`, `s3:delimiter`, `s3:max-keys`, `s3:VersionId`, `s3:x-amz-server-side-encryption` and `s3:RequestObjectTag/<key>`.
 
 A policy principal matches a gio user by account name, access key, `arn:aws:iam::<account>:root` or `arn:aws:iam::<account>:user/<access key>`.
+
+## Temporary credentials (STS and OIDC)
+
+gio answers Security Token Service calls on the S3 endpoint, so `aws sts ...`, the SDKs' credential providers and tools that log in with OIDC all work by pointing them at the same URL. Temporary credentials last 15 minutes to 12 hours, are sent with `x-amz-security-token`, and are self-contained: any node of a cluster accepts them, and gio stores nothing per session. They are sealed with the master key, so rotating it ends every session.
+
+Any user can get temporary credentials for itself with the built-in role `self`, optionally narrowed by a session policy:
+
+```sh
+aws sts assume-role --role-arn arn:gio:iam::self:role/self --role-session-name ci \
+  --policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::builds/*"}]}'
+```
+
+Other roles, and the OIDC providers whose ID tokens can assume them, are defined in the file passed with `--sts-config`:
+
+```json
+{
+  "providers": [{"issuer": "https://accounts.google.com"}],
+  "roles": [
+    {"name": "uploader", "owner": "media", "users": ["ci-key"], "maxSessionSeconds": 3600,
+     "policy": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": "s3:PutObject", "Resource": "arn:aws:s3:::incoming/*"}]}},
+    {"name": "readers", "owner": "media",
+     "webIdentity": {"issuer": "https://accounts.google.com", "audiences": ["my-client-id"], "claims": {"email": ["*@example.com"]}},
+     "policy": {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["s3:GetObject", "s3:ListBucket"], "Resource": "*"}]}}
+  ]
+}
+```
+
+A role acts as its `owner` account, limited by its `policy` and by any session policy; buckets it creates belong to the owner. `users` lists the access keys or accounts that may call AssumeRole for it. `webIdentity` lets holders of an ID token from that issuer call AssumeRoleWithWebIdentity: gio fetches the provider's keys through OIDC discovery (or `jwksUrl`), checks the signature (RS, PS and ES algorithms), issuer, audience, expiry and the listed claims, which accept `*` and `?` wildcards. Bucket policies can name a session by its role ARN `arn:gio:iam::<owner>:role/<name>`, by `arn:gio:sts::<owner>:assumed-role/<name>/<session>`, or by the token's subject. Temporary credentials cannot call AssumeRole again.
 
 ## Encryption at rest
 
@@ -100,6 +144,32 @@ As in S3, SSE-C requests must use HTTPS. Behind a proxy that terminates TLS, pas
 ## Lifecycle rules
 
 gio checks every bucket's lifecycle rules once an hour (`--lifecycle-interval`). Day counts work as in S3: an object written at 15:30 with `Days=1` expires at midnight UTC after one full day. Expiring the current version of a versioned object adds a delete marker; noncurrent versions are counted from the moment the next version replaced them.
+
+## S3 Select
+
+SelectObjectContent runs a SQL query over one CSV or JSON object and streams back the matching rows, so clients fetch only what they need:
+
+```sh
+aws s3api select-object-content --bucket logs --key 2026/06/01.csv.gz --expression-type SQL \
+  --expression "SELECT s.path, COUNT(*) FROM S3Object s WHERE CAST(s.status AS INT) >= 500" \
+  --input-serialization '{"CSV":{"FileHeaderInfo":"USE"},"CompressionType":"GZIP"}' \
+  --output-serialization '{"JSON":{}}' out.json
+```
+
+The SQL is the S3 Select dialect: `SELECT` with `*`, columns, aliases and expressions; `FROM S3Object` with an alias and, for JSON, paths such as `S3Object[*].items[*]`; `WHERE`; `LIMIT`; `AND`, `OR`, `NOT`, comparisons, `LIKE`, `BETWEEN`, `IN`, `IS [NOT] NULL` and `IS [NOT] MISSING`, arithmetic, `||` and `CASE`; `CAST` to INT, FLOAT, DECIMAL, STRING, BOOL and TIMESTAMP; the aggregates COUNT, SUM, AVG, MIN and MAX; and the functions LOWER, UPPER, TRIM, SUBSTRING, CHAR_LENGTH, COALESCE, NULLIF, ABS, UTCNOW, TO_TIMESTAMP, TO_STRING, DATE_ADD, DATE_DIFF and EXTRACT. CSV columns are named by the header row with `FileHeaderInfo` `USE`, or by position as `_1`, `_2`. Input can be GZIP or BZIP2 compressed; Parquet is not supported. Scan ranges work on uncompressed CSV and JSON lines and process the records that start inside the range. Results stream as the AWS event stream, with progress and stats messages.
+
+## Pull-through cache
+
+A bucket can be a cache of a bucket on another S3 endpoint, such as AWS S3 or another gio. A GET or HEAD for a key the local bucket does not have fetches it from upstream, stores it in the local bucket and serves it; later reads are local. Add the upstream to the targets file as a replication target and list the cache bucket:
+
+```json
+{
+  "replication": [{"id": "aws", "endpoint": "https://s3.eu-west-1.amazonaws.com", "region": "eu-west-1", "accessKey": "...", "secretKey": "..."}],
+  "cache": [{"bucket": "datasets", "target": "aws", "remoteBucket": "public-datasets", "remotePrefix": "v2/"}]
+}
+```
+
+Create the local bucket first. Reads are authorized against the local bucket as usual. Content type, other stored headers and user metadata come from upstream, and the copy gets the local bucket's default encryption and Object Lock retention. Concurrent misses for one key share a single download. Writes, deletes and listings stay local: a listing shows only what has been cached, and a locally deleted key (a delete marker in a versioned bucket) is not fetched again. Cached copies are not revalidated against upstream; use a lifecycle expiration rule to refresh them. Fills are counted in `gio_cache_fills_total{result}`. The ETag of a cached copy is the MD5 of its bytes, so it differs from the upstream ETag for objects uploaded in parts.
 
 ## Event notifications
 
@@ -186,6 +256,7 @@ With `--metrics-addr`, gio serves Prometheus metrics at `/metrics`:
 | `gio_s3_received_bytes_total{api}`, `gio_s3_sent_bytes_total{api}` | Body bytes in and out |
 | `gio_feed_changes_total{result}` | Event and replication deliveries: delivered, retried, dropped |
 | `gio_lifecycle_actions_total` | Versions expired and uploads aborted by lifecycle rules |
+| `gio_cache_fills_total{result}` | Pull-through cache misses: filled, upstream_miss, error |
 | `gio_cluster_leader`, `gio_cluster_members{state}` | Whether this node leads, and members by state |
 | `gio_raft_applied_index`, `gio_raft_term` | Raft progress |
 | `gio_heal_passes_total`, `gio_heal_shards_total{action}`, `gio_heal_last_pass{kind}` | Healer work; alert on `gio_heal_last_pass{kind="missing"} > 0` or `{kind="failed"} > 0` |
@@ -242,7 +313,10 @@ CI runs all of them on every pull request. The s3-tests job fails if fewer than 
 - In a cluster every metadata write goes through the leader, so write throughput is bounded by one node's bbolt.
 - Replication copies new versions only, to one destination per rule, and does not replicate deletes of specific versions.
 - Notifications go to webhooks only, not to SQS, SNS or Lambda.
-- No ACL changes, CORS, browser POST uploads, Object Lock, SSE-KMS or lifecycle transitions.
+- No ACL changes, CORS, website hosting, browser POST uploads, SSE-KMS or lifecycle transitions.
+- S3 Select reads CSV and JSON, not Parquet.
+- The admin console signs in with access keys only, not through an OIDC provider; OIDC login is available to S3 clients through AssumeRoleWithWebIdentity.
+- Pull-through cache buckets do not list upstream keys or revalidate cached copies.
 - On a single server, blobs left by a crash between the blob write and the metadata commit are not yet garbage-collected. In a cluster, the healer removes them.
 - An object overwritten while another client is still downloading it can cut that download short, because the old blob is freed right away.
 - SigV2 is not supported. aws CLI v1 users need `s3 = signature_version = s3v4` in their config for presigned URLs.

@@ -42,6 +42,9 @@ func (s *Server) createBucket(w http.ResponseWriter, req *request) error {
 	if !validBucketName(req.bucket) {
 		return s3err.InvalidBucketName
 	}
+	if err := s.sessionAllowed(req, "s3:CreateBucket", "arn:aws:s3:::"+req.bucket, ""); err != nil {
+		return err
+	}
 	if req.ContentLength > 0 {
 		var cfg struct {
 			LocationConstraint string `xml:"LocationConstraint"`
@@ -51,8 +54,9 @@ func (s *Server) createBucket(w http.ResponseWriter, req *request) error {
 		}
 	}
 	bk := meta.Bucket{Name: req.bucket, Owner: req.auth.Creds.Owner, Created: s.now()}
-	if req.Header.Get("X-Amz-Bucket-Object-Lock-Enabled") == "true" {
-		return s3err.NotImplemented.WithMessage("Object Lock is not implemented.")
+	if strings.EqualFold(req.Header.Get("X-Amz-Bucket-Object-Lock-Enabled"), "true") {
+		// Object Lock needs versioning, which then stays enabled.
+		bk.Versioning, bk.ObjectLock = meta.VersioningEnabled, &meta.ObjectLock{}
 	}
 	err := s.Meta.CreateBucket(bk)
 	if errors.Is(err, meta.ErrBucketExists) {
@@ -95,6 +99,9 @@ func (s *Server) deleteBucket(w http.ResponseWriter, req *request) error {
 
 func (s *Server) listBuckets(w http.ResponseWriter, req *request) error {
 	if err := requireSigned(req); err != nil {
+		return err
+	}
+	if err := s.sessionAllowed(req, "s3:ListAllMyBuckets", "arn:aws:s3:::*", ""); err != nil {
 		return err
 	}
 	all, err := s.Meta.ListBuckets()
@@ -175,6 +182,9 @@ func (s *Server) putBucketVersioning(w http.ResponseWriter, req *request) error 
 		return s3err.MalformedXML
 	}
 	if err := s.Meta.UpdateBucket(req.bucket, func(b *meta.Bucket) error {
+		if b.ObjectLock != nil && in.Status != meta.VersioningEnabled {
+			return errLockVersioning
+		}
 		b.Versioning = in.Status
 		return nil
 	}); err != nil {

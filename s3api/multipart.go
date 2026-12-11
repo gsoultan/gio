@@ -36,11 +36,15 @@ func (s *Server) createMultipartUpload(w http.ResponseWriter, req *request) erro
 	if err != nil {
 		return err
 	}
+	lock, err := s.lockFor(req, b, req.key)
+	if err != nil {
+		return err
+	}
 	enc, _, err := s.newEncryption(req, b, req.key)
 	if err != nil {
 		return err
 	}
-	u := meta.Upload{
+	u := meta.Upload{Lock: lock,
 		Bucket: req.bucket, Key: req.key, ID: newUploadID(),
 		Owner: b.Owner, Initiated: s.now(),
 		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
@@ -244,7 +248,7 @@ func (s *Server) completeMultipartUpload(w http.ResponseWriter, req *request) er
 		Bucket: req.bucket, Key: req.key, Size: size, ETag: etag,
 		Modified: s.now(), Owner: b.Owner,
 		Headers: u.Headers, UserMeta: u.UserMeta, Tags: u.Tags, SSE: u.SSE,
-		Segments: segments, PartCount: len(used), Event: meta.EventCompleteMultipart,
+		Segments: segments, PartCount: len(used), Event: meta.EventCompleteMultipart, Lock: u.Lock,
 	}
 	s.markReplication(req, b, obj)
 	replaced, unused, err := s.Meta.CompleteUpload(req.bucket, req.key, uploadID, used, obj, cond)

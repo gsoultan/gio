@@ -45,6 +45,7 @@ import (
 	"github.com/gsoultan/gio/metrics"
 	"github.com/gsoultan/gio/s3api"
 	"github.com/gsoultan/gio/sse"
+	"github.com/gsoultan/gio/sts"
 	"github.com/gsoultan/gio/users"
 )
 
@@ -80,6 +81,7 @@ func runServer(args []string) error {
 	masterKeyFile := fs.String("master-key-file", os.Getenv("GIO_MASTER_KEY_FILE"), "file holding the 32-byte encryption master key, raw or base64 (env GIO_MASTER_KEY_FILE); default <data>/master.key, created on first start")
 	consoleAddr := fs.String("console-addr", ":9001", "listen address for the admin console; empty disables it")
 	lifecycleEvery := fs.Duration("lifecycle-interval", time.Hour, "how often lifecycle rules run; 0 disables them")
+	stsFile := fs.String("sts-config", "", "JSON file of STS roles and OIDC providers for AssumeRole and AssumeRoleWithWebIdentity")
 	targetsFile := fs.String("targets", "", "JSON file with webhook and replication targets that bucket configurations can name")
 	metricsAddr := fs.String("metrics-addr", "", "listen address for Prometheus metrics at /metrics; empty disables them")
 	metricsToken := fs.String("metrics-token", os.Getenv("GIO_METRICS_TOKEN"), "bearer token scrapers must send for /metrics (env GIO_METRICS_TOKEN); empty allows any scraper")
@@ -170,10 +172,19 @@ func runServer(args []string) error {
 	}
 
 	keys := &users.Store{Root: creds, File: fileUsers, Meta: store, MasterKey: masterKey}
+	issuer := sts.NewIssuer(masterKey)
+	var stsCfg *sts.Config
+	if *stsFile != "" {
+		if stsCfg, err = sts.LoadConfig(*stsFile); err != nil {
+			return err
+		}
+	}
 	srv := &s3api.Server{
-		Engine:            eng,
-		Meta:              store,
-		Verifier:          &auth.Verifier{Creds: keys},
+		Engine:   eng,
+		Meta:     store,
+		Verifier: &auth.Verifier{Creds: keys, Sessions: issuer},
+		STS: &sts.Handler{Verifier: &auth.Verifier{Creds: keys, Sessions: issuer, Service: "sts"},
+			Issuer: issuer, Config: stsCfg, Logger: logger},
 		Region:            *region,
 		Logger:            logger,
 		MasterKey:         masterKey,

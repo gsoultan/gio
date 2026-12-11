@@ -46,6 +46,13 @@ const (
 	actPutBucketNotification       = "s3:PutBucketNotification"
 	actGetReplicationConfiguration = "s3:GetReplicationConfiguration"
 	actPutReplicationConfiguration = "s3:PutReplicationConfiguration"
+	actPutObjectRetention          = "s3:PutObjectRetention"
+	actGetObjectRetention          = "s3:GetObjectRetention"
+	actPutObjectLegalHold          = "s3:PutObjectLegalHold"
+	actGetObjectLegalHold          = "s3:GetObjectLegalHold"
+	actBypassGovernance            = "s3:BypassGovernanceRetention"
+	actPutBucketObjectLock         = "s3:PutBucketObjectLockConfiguration"
+	actGetBucketObjectLock         = "s3:GetBucketObjectLockConfiguration"
 )
 
 // ownerOnly lists actions the bucket owner can always perform, even when
@@ -89,6 +96,13 @@ func principals(req *request) []string {
 	ids := []string{c.Owner, c.AccessKey,
 		"arn:aws:iam::" + c.Owner + ":root",
 		"arn:aws:iam::" + c.Owner + ":user/" + c.AccessKey,
+	}
+	if sess := c.Session; sess != nil {
+		// A role session is known by its role, not by its temporary key.
+		ids = []string{c.AccessKey, sess.Role, sess.AssumedRole}
+		if sess.Subject != "" {
+			ids = append(ids, sess.Subject)
+		}
 	}
 	return ids
 }
@@ -166,6 +180,13 @@ func (s *Server) bucketFor(req *request, name, key, action string) (meta.Bucket,
 // key inside it when key is not empty.
 func (s *Server) allowed(req *request, b meta.Bucket, key, action string) error {
 	name := b.Name
+	resource := policy.BucketARN(name)
+	if key != "" {
+		resource = policy.ObjectARN(name, key)
+	}
+	if err := s.sessionAllowed(req, action, resource, key); err != nil {
+		return err
+	}
 	isOwner := !req.auth.Anonymous && req.auth.Creds.Owner == b.Owner
 	if isOwner && ownerOnly[action] {
 		return nil
@@ -177,10 +198,6 @@ func (s *Server) allowed(req *request, b meta.Bucket, key, action string) error 
 			// A stored policy always parsed once; treat a failure as deny.
 			s.log().Error("stored bucket policy does not parse", "bucket", b.Name, "err", err)
 			return s3err.AccessDenied
-		}
-		resource := policy.BucketARN(name)
-		if key != "" {
-			resource = policy.ObjectARN(name, key)
 		}
 		conds := conditionContext(req, key)
 		if key != "" && strings.Contains(strings.ToLower(b.Policy), "s3:existingobjecttag/") {
@@ -205,6 +222,51 @@ func (s *Server) allowed(req *request, b meta.Bucket, key, action string) error 
 		return nil
 	}
 	return s3err.AccessDenied
+}
+
+// sessionAllowed applies the identity policies of temporary credentials:
+// a role's policy and the session policy each have to allow the action.
+// Long-term credentials have none.
+func (s *Server) sessionAllowed(req *request, action, resource, key string) error {
+	if req.auth == nil || req.auth.Anonymous || req.auth.Creds.Session == nil {
+		return nil
+	}
+	for _, doc := range req.auth.Creds.Session.Policies {
+		p, err := s.identityPolicies.get(doc)
+		if err != nil {
+			s.log().Error("session policy does not parse", "err", err)
+			return s3err.AccessDenied
+		}
+		d := p.Evaluate(policy.Request{Principals: principals(req), Action: action, Resource: resource,
+			Conditions: conditionContext(req, key)})
+		if d != policy.Allow {
+			return s3err.AccessDenied
+		}
+	}
+	return nil
+}
+
+// identityCache keeps parsed identity policies keyed by their JSON text.
+type identityCache struct {
+	mu sync.Mutex
+	m  map[string]*policy.Policy
+}
+
+func (c *identityCache) get(doc string) (*policy.Policy, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if p, ok := c.m[doc]; ok {
+		return p, nil
+	}
+	p, err := policy.ParseIdentity([]byte(doc))
+	if err != nil {
+		return nil, err
+	}
+	if c.m == nil || len(c.m) > 1000 {
+		c.m = map[string]*policy.Policy{}
+	}
+	c.m[doc] = p
+	return p, nil
 }
 
 // requireSigned rejects anonymous callers for operations that have no

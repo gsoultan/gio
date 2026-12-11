@@ -72,7 +72,7 @@ func TestReplicatedWrites(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := leader.DeleteObject("b", "y", "", nil, ""); err != nil {
+	if _, err := leader.DeleteObject("b", "y", "", nil, DeleteOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	if err := leader.CreateUpload(Upload{Bucket: "b", Key: "m", ID: "u1"}); err != nil {

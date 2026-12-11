@@ -24,6 +24,9 @@ import (
 type Targets struct {
 	Webhooks    []Webhook           `json:"webhooks,omitempty"`
 	Replication []ReplicationTarget `json:"replication,omitempty"`
+	// Cache lists the buckets that are pull-through caches of a bucket
+	// on a replication target.
+	Cache []CacheBucket `json:"cache,omitempty"`
 }
 
 // Webhook receives bucket events as S3 event notification JSON in a POST.
@@ -79,6 +82,15 @@ func LoadTargets(path string) (*Targets, error) {
 			return nil, fmt.Errorf("targets file %s: replication target %q listed twice", path, r.ID)
 		}
 		seen["r"+r.ID] = true
+	}
+	for _, c := range t.Cache {
+		if c.Bucket == "" || c.RemoteBucket == "" || !seen["r"+c.Target] {
+			return nil, fmt.Errorf("targets file %s: cache bucket %q needs a bucket, a remoteBucket and the id of a replication target", path, c.Bucket)
+		}
+		if seen["c"+c.Bucket] {
+			return nil, fmt.Errorf("targets file %s: cache bucket %q listed twice", path, c.Bucket)
+		}
+		seen["c"+c.Bucket] = true
 	}
 	return &t, nil
 }

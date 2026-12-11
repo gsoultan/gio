@@ -66,6 +66,44 @@ type Bucket struct {
 	Notification string `json:"notification,omitempty"`
 	// Replication is the bucket replication configuration, as S3 XML.
 	Replication string `json:"replication,omitempty"`
+	// ObjectLock is set on buckets with Object Lock enabled. It cannot be
+	// turned off again.
+	ObjectLock *ObjectLock `json:"lock,omitempty"`
+}
+
+// Object Lock retention modes.
+const (
+	LockGovernance = "GOVERNANCE"
+	LockCompliance = "COMPLIANCE"
+)
+
+// ObjectLock is a bucket's Object Lock configuration. Mode and Days or
+// Years are the default retention for new versions, if any.
+type ObjectLock struct {
+	Mode  string `json:"mode,omitempty"`
+	Days  int    `json:"days,omitempty"`
+	Years int    `json:"years,omitempty"`
+}
+
+// Retention is an object version's Object Lock state.
+type Retention struct {
+	// Mode is LockGovernance or LockCompliance, with Until; or empty.
+	Mode  string    `json:"mode,omitempty"`
+	Until time.Time `json:"until,omitzero"`
+	// LegalHold blocks deletes until it is released, regardless of Until.
+	LegalHold bool `json:"hold,omitempty"`
+}
+
+// Locked reports whether the version cannot be removed or have its
+// retention shortened at now. A governance lock can be bypassed.
+func (r Retention) Locked(now time.Time, bypassGovernance bool) bool {
+	if r.LegalHold {
+		return true
+	}
+	if r.Mode == "" || !now.Before(r.Until) {
+		return false
+	}
+	return r.Mode == LockCompliance || !bypassGovernance
 }
 
 // Replication states of an object version, as the
@@ -125,6 +163,8 @@ type Object struct {
 	IsLatest bool `json:"-"`
 	// Replication is the version's bucket replication state, if any.
 	Replication string `json:"repl,omitempty"`
+	// Lock is the version's Object Lock retention and legal hold.
+	Lock Retention `json:"lock,omitzero"`
 
 	// Event names the operation that wrote this version, for the change
 	// log, such as EventCopy. Empty means EventPut. It is not stored.
@@ -155,6 +195,8 @@ type Upload struct {
 	Tags      map[string]string `json:"tags,omitempty"`
 	// SSE is the encryption every part is written with, if any.
 	SSE *SSE `json:"sse,omitempty"`
+	// Lock is applied to the object when the upload completes.
+	Lock Retention `json:"lock,omitzero"`
 }
 
 // Part is one uploaded part of a multipart upload.
@@ -248,6 +290,16 @@ type DeleteResult struct {
 	Marker *Object
 }
 
+// DeleteOptions modify DeleteObject.
+type DeleteOptions struct {
+	// Cause is "" for a client request or CauseLifecycle.
+	Cause string
+	// Guard, if set, is called inside the transaction with each version
+	// about to be removed for good, and aborts the delete with its error.
+	// Object Lock uses it.
+	Guard func(target *Object) error
+}
+
 // Store is the metadata store contract.
 type Store interface {
 	CreateBucket(b Bucket) error
@@ -272,8 +324,7 @@ type Store interface {
 	PutObject(obj *Object, cond Precondition) (replaced *Object, err error)
 	// DeleteObject deletes the latest version (versionID == "") the way the
 	// bucket's versioning state says, or removes one version permanently.
-	// cause is "" for a client request or CauseLifecycle.
-	DeleteObject(bucket, key, versionID string, cond Precondition, cause string) (DeleteResult, error)
+	DeleteObject(bucket, key, versionID string, cond Precondition, opts DeleteOptions) (DeleteResult, error)
 	// UpdateObject rewrites one version's record in place, such as its tags.
 	UpdateObject(bucket, key, versionID string, fn func(o *Object) error) error
 	// ListObjects lists latest versions that are not delete markers.

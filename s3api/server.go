@@ -17,6 +17,7 @@ import (
 	"github.com/gsoultan/gio/engine"
 	"github.com/gsoultan/gio/meta"
 	"github.com/gsoultan/gio/s3err"
+	"github.com/gsoultan/gio/sts"
 )
 
 // Limits from the Amazon S3 documentation.
@@ -61,11 +62,15 @@ type Server struct {
 	// Targets are the webhooks and replication destinations bucket
 	// configurations can name.
 	Targets *Targets
+	// STS, when set, serves Security Token Service calls sent to "/".
+	STS http.Handler
 
-	policies  policyCache
-	repl      replClients
-	feedStats feedCounters
-	metrics   *serverMetrics
+	policies         policyCache
+	identityPolicies identityCache
+	repl             replClients
+	cacheFills       fills
+	feedStats        feedCounters
+	metrics          *serverMetrics
 
 	lifecycleActions atomic.Int64
 }
@@ -130,6 +135,10 @@ func (s *Server) ServeAs(w http.ResponseWriter, r *http.Request, creds auth.Cred
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, pre *auth.Result) {
+	if pre == nil && s.STS != nil && sts.IsRequest(r) {
+		s.STS.ServeHTTP(w, r)
+		return
+	}
 	req := &request{Request: r, id: newRequestID(), query: r.URL.Query()}
 	w.Header().Set("X-Amz-Request-Id", req.id)
 	w.Header().Set("Server", "gio")
@@ -183,10 +192,10 @@ func (s *Server) route(r *http.Request) (bucket, key string) {
 // NotImplemented error instead of being mistaken for a plain object call.
 var unsupportedSubresources = []string{
 	"accelerate", "acl", "analytics", "attributes", "cors",
-	"intelligent-tiering", "inventory", "legal-hold", "logging",
-	"metrics", "object-lock", "ownershipControls",
+	"intelligent-tiering", "inventory", "logging",
+	"metrics", "ownershipControls",
 	"publicAccessBlock", "requestPayment",
-	"restore", "retention", "select", "torrent", "website",
+	"restore", "torrent", "website",
 }
 
 func (req *request) has(q string) bool { return req.query.Has(q) }
@@ -228,6 +237,8 @@ func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 			return s.putBucketNotification(w, req)
 		case req.has("replication"):
 			return s.putBucketReplication(w, req)
+		case req.has("object-lock"):
+			return s.putObjectLockConfiguration(w, req)
 		case req.has("tagging"):
 			return s3err.NotImplemented
 		}
@@ -266,6 +277,8 @@ func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 			return s.getBucketNotification(w, req)
 		case req.has("replication"):
 			return s.getBucketReplication(w, req)
+		case req.has("object-lock"):
+			return s.getObjectLockConfiguration(w, req)
 		case req.has("uploads"):
 			return s.listMultipartUploads(w, req)
 		case req.has("versions"):
@@ -300,6 +313,10 @@ func (s *Server) dispatchObject(w http.ResponseWriter, req *request) error {
 			return s.uploadPart(w, req)
 		case req.has("tagging"):
 			return s.putObjectTagging(w, req)
+		case req.has("retention"):
+			return s.putObjectRetention(w, req)
+		case req.has("legal-hold"):
+			return s.putObjectLegalHold(w, req)
 		case req.Header.Get("X-Amz-Copy-Source") != "":
 			return s.copyObject(w, req)
 		default:
@@ -311,6 +328,10 @@ func (s *Server) dispatchObject(w http.ResponseWriter, req *request) error {
 			return s.listParts(w, req)
 		case req.has("tagging"):
 			return s.getObjectTagging(w, req)
+		case req.has("retention"):
+			return s.getObjectRetention(w, req)
+		case req.has("legal-hold"):
+			return s.getObjectLegalHold(w, req)
 		default:
 			return s.getObject(w, req, false)
 		}
@@ -331,6 +352,8 @@ func (s *Server) dispatchObject(w http.ResponseWriter, req *request) error {
 			return s.createMultipartUpload(w, req)
 		case req.has("uploadId"):
 			return s.completeMultipartUpload(w, req)
+		case req.has("select"):
+			return s.selectObjectContent(w, req)
 		}
 		return s3err.NotImplemented
 	}

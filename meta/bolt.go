@@ -558,9 +558,9 @@ func (s *Bolt) PutObject(obj *Object, cond Precondition) (*Object, error) {
 }
 
 // DeleteObject implements Store.
-func (s *Bolt) DeleteObject(bucket, key, versionID string, cond Precondition, cause string) (DeleteResult, error) {
+func (s *Bolt) DeleteObject(bucket, key, versionID string, cond Precondition, opts DeleteOptions) (DeleteResult, error) {
 	delEvent, markerEvent := EventDelete, EventDeleteMarker
-	if cause == CauseLifecycle {
+	if opts.Cause == CauseLifecycle {
 		delEvent, markerEvent = EventLifecycleDelete, EventLifecycleDeleteMarker
 	}
 	var res DeleteResult
@@ -596,6 +596,11 @@ func (s *Bolt) DeleteObject(bucket, key, versionID string, cond Precondition, ca
 				if cur == nil {
 					return nil
 				}
+				if opts.Guard != nil {
+					if err := opts.Guard(cur); err != nil {
+						return err
+					}
+				}
 				res.Removed = cur
 				if err := vb.Delete(versionKey(key, cur.Seq)); err != nil {
 					return err
@@ -617,6 +622,11 @@ func (s *Bolt) DeleteObject(bucket, key, versionID string, cond Precondition, ca
 		target, err := findVersion(vb, bucket, key, versionID)
 		if err != nil || target == nil {
 			return err
+		}
+		if opts.Guard != nil {
+			if err := opts.Guard(target); err != nil {
+				return err
+			}
 		}
 		latest, err := latestVersion(vb, bucket, key)
 		if err != nil {
