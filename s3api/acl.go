@@ -40,20 +40,20 @@ const (
 )
 
 const (
-	actGetBucketAcl          = "s3:GetBucketAcl"
-	actPutBucketAcl          = "s3:PutBucketAcl"
-	actGetObjectAcl          = "s3:GetObjectAcl"
-	actGetObjectVersionAcl   = "s3:GetObjectVersionAcl"
-	actPutObjectAcl          = "s3:PutObjectAcl"
-	actPutObjectVersionAcl   = "s3:PutObjectVersionAcl"
-	actGetOwnershipControls  = "s3:GetBucketOwnershipControls"
-	actPutOwnershipControls  = "s3:PutBucketOwnershipControls"
-	actGetBucketCORS         = "s3:GetBucketCORS"
-	actPutBucketCORS         = "s3:PutBucketCORS"
-	actGetBucketWebsite      = "s3:GetBucketWebsite"
-	actPutBucketWebsite      = "s3:PutBucketWebsite"
-	actDeleteBucketWebsite   = "s3:DeleteBucketWebsite"
-	actRestoreObject         = "s3:RestoreObject"
+	actGetBucketAcl         = "s3:GetBucketAcl"
+	actPutBucketAcl         = "s3:PutBucketAcl"
+	actGetObjectAcl         = "s3:GetObjectAcl"
+	actGetObjectVersionAcl  = "s3:GetObjectVersionAcl"
+	actPutObjectAcl         = "s3:PutObjectAcl"
+	actPutObjectVersionAcl  = "s3:PutObjectVersionAcl"
+	actGetOwnershipControls = "s3:GetBucketOwnershipControls"
+	actPutOwnershipControls = "s3:PutBucketOwnershipControls"
+	actGetBucketCORS        = "s3:GetBucketCORS"
+	actPutBucketCORS        = "s3:PutBucketCORS"
+	actGetBucketWebsite     = "s3:GetBucketWebsite"
+	actPutBucketWebsite     = "s3:PutBucketWebsite"
+	actDeleteBucketWebsite  = "s3:DeleteBucketWebsite"
+	actRestoreObject        = "s3:RestoreObject"
 )
 
 var (

@@ -87,4 +87,3 @@ func (s *Server) getBucketPolicyStatus(w http.ResponseWriter, req *request) erro
 		IsPublic bool     `xml:"IsPublic"`
 	}{Xmlns: xmlns, IsPublic: p.IsPublic()})
 }
-
