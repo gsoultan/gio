@@ -200,6 +200,8 @@ func runServer(args []string) error {
 	}
 	if node != nil {
 		srv.IsLeader = node.IsLeader
+		srv.LayoutEpoch = node.LayoutEpoch
+		node.OnLayoutChange = srv.TriggerRelayout
 	}
 	if *targetsFile != "" {
 		if srv.Targets, err = s3api.LoadTargets(*targetsFile); err != nil {
@@ -238,6 +240,7 @@ func runServer(args []string) error {
 	ctx, stop := context.WithCancel(context.Background())
 	defer stop()
 	srv.StartLifecycle(ctx, *lifecycleEvery)
+	srv.StartRelayout(ctx, time.Minute)
 	srv.StartFeed(ctx, *feedEvery)
 
 	servers := []*http.Server{httpSrv}
@@ -344,7 +347,7 @@ func deriveKey(master []byte, purpose string) []byte {
 // runCluster runs the "gio cluster" administration commands.
 func runCluster(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: gio cluster status|add|remove|heal --cluster FILE --node URL [--id ID --raft HOST:PORT --url URL]")
+		return errors.New("usage: gio cluster status|add|remove|heal|layout --cluster FILE --node URL [--id ID --raft HOST:PORT --url URL] [--data N --parity M]")
 	}
 	cmd := args[0]
 	fs := flag.NewFlagSet("cluster "+cmd, flag.ExitOnError)
@@ -354,6 +357,8 @@ func runCluster(args []string) error {
 	raftAddr := fs.String("raft", "", "raft host:port of the node to add")
 	url := fs.String("url", "", "S3 URL of the node to add")
 	consoleURL := fs.String("console", "", "console URL of the node to add")
+	data := fs.Int("data", 0, "data shards per stripe (layout)")
+	parity := fs.Int("parity", -1, "parity shards per stripe (layout)")
 	fs.Parse(args[1:])
 	if *file == "" {
 		return errors.New("--cluster is required")
@@ -374,6 +379,11 @@ func runCluster(args []string) error {
 	case "heal":
 		err = a.Heal()
 		out = map[string]string{"heal": "started"}
+	case "layout":
+		if *data < 1 || *parity < 0 {
+			return errors.New("layout needs --data N and --parity M")
+		}
+		out, err = a.SetLayout(*data, *parity)
 	default:
 		return fmt.Errorf("unknown cluster command %q", cmd)
 	}

@@ -34,6 +34,7 @@ type tnode struct {
 	dir   string
 	node  *cluster.Node
 	store *meta.Bolt
+	srv   *s3api.Server
 	http  *http.Server
 	ln    net.Listener
 }
@@ -95,7 +96,7 @@ func (c *tcluster) start(id string, spec *cluster.NodeSpec) {
 		t.Fatal(err)
 	}
 	srv := &s3api.Server{
-		Engine: node.Engine, Meta: store, Logger: logger(), IsLeader: node.IsLeader,
+		Engine: node.Engine, Meta: store, Logger: logger(), IsLeader: node.IsLeader, LayoutEpoch: node.LayoutEpoch,
 		Verifier:  &auth.Verifier{Creds: auth.Static{ak: {AccessKey: ak, SecretKey: sk, Owner: "root"}}},
 		MasterKey: bytes.Repeat([]byte{9}, 32),
 	}
@@ -105,7 +106,7 @@ func (c *tcluster) start(id string, spec *cluster.NodeSpec) {
 	}
 	hs := &http.Server{Handler: node.Handler("s3", srv)}
 	go hs.Serve(ln)
-	tn.node, tn.store, tn.http, tn.ln = node, store, hs, ln
+	tn.node, tn.store, tn.srv, tn.http, tn.ln = node, store, srv, hs, ln
 }
 
 // stop shuts a node down hard: listeners close, in-flight work is cut.
@@ -372,5 +373,94 @@ func TestClusterAddAndRemoveNodes(t *testing.T) {
 		if got := get(t, c.client("n4"), "grow", k); !bytes.Equal(got, v) {
 			t.Fatalf("%s mismatch after removing %s", k, victim)
 		}
+	}
+}
+
+func TestClusterChangeLayout(t *testing.T) {
+	c := newCluster(t, 4)
+	ctx := context.Background()
+	leaderID := c.waitLeader()
+	cl := c.client(leaderID)
+	if _, err := cl.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: aws.String("wide")}); err != nil {
+		t.Fatal(err)
+	}
+	objects := map[string][]byte{}
+	for i := 0; i < 6; i++ {
+		k := fmt.Sprintf("obj-%02d", i)
+		objects[k] = random(300<<10 + i)
+		put(t, cl, "wide", k, objects[k])
+	}
+	enc := random(200 << 10)
+	if _, err := cl.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("wide"), Key: aws.String("sealed"),
+		Body: bytes.NewReader(enc), ServerSideEncryption: "AES256"}); err != nil {
+		t.Fatal(err)
+	}
+	objects["sealed"] = enc
+	total := func() int {
+		n := 0
+		for _, v := range shardCount(c) {
+			n += v
+		}
+		return n
+	}
+	if got := total(); got != 7*3 {
+		t.Fatalf("2+1 layout: %d shards, want %d", got, 7*3)
+	}
+
+	// Change the layout through any node's admin API.
+	admin := &cluster.Admin{Config: c.cfg, URL: c.nodes[c.follower()].spec.URL}
+	m, err := admin.SetLayout(2, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Data != 2 || m.Parity != 2 || m.LayoutEpoch != 1 {
+		t.Fatalf("members after layout change: %+v", m)
+	}
+	if _, err := admin.SetLayout(0, 1); err == nil {
+		t.Fatal("accepted 0 data shards")
+	}
+	// The follower answering status learns the layout through Raft.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st, err := admin.Status()
+		if err == nil && st.Data == 2 && st.Parity == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("status: %+v %v", st, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// New objects use the new layout at once.
+	fresh := random(300 << 10)
+	put(t, cl, "wide", "fresh", fresh)
+	objects["fresh"] = fresh
+	if got := total(); got != 7*3+4 {
+		t.Fatalf("new object: %d shards, want %d", got, 7*3+4)
+	}
+
+	// The leader rewrites the rest.
+	srv := c.nodes[leaderID].srv
+	if !srv.RelayoutPending() {
+		t.Fatal("no relayout pending")
+	}
+	rs, err := srv.RunRelayout(ctx)
+	if err != nil || rs.Rewritten != 7 || rs.Failed != 0 || rs.Epoch != 1 {
+		t.Fatalf("relayout: %+v %v", rs, err)
+	}
+	if srv.RelayoutPending() {
+		t.Fatal("relayout still pending after a clean pass")
+	}
+	if got := total(); got != 8*4 {
+		t.Fatalf("after relayout: %d shards, want %d", got, 8*4)
+	}
+	for k, v := range objects {
+		if got := get(t, c.client(c.follower()), "wide", k); !bytes.Equal(got, v) {
+			t.Fatalf("%s mismatch after relayout", k)
+		}
+	}
+	if rs, err := srv.RunRelayout(ctx); err != nil || rs.Rewritten != 0 {
+		t.Fatalf("second pass: %+v %v", rs, err)
 	}
 }

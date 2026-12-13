@@ -39,6 +39,13 @@ type Placement interface {
 	All() []string
 }
 
+// LayoutSource is implemented by a Placement whose data and parity counts
+// can change while the cluster runs. A zero data count means the Engine's
+// own Data and Parity apply.
+type LayoutSource interface {
+	ErasureLayout() (data, parity int)
+}
+
 // ErrNotEnoughShards means too many shards of a blob are unreachable.
 var ErrNotEnoughShards = errors.New("erasure: not enough shards available")
 
@@ -86,9 +93,29 @@ func (e *Engine) Layout(n int, small bool) (k, m int) {
 		}
 		return 1, min(copies, n) - 1
 	}
-	total := min(max(e.Data, 1)+e.Parity, n)
-	m = min(e.Parity, total/2)
+	data, parity := e.Data, e.Parity
+	if ls, ok := e.P.(LayoutSource); ok {
+		if d, p := ls.ErasureLayout(); d > 0 {
+			data, parity = d, p
+		}
+	}
+	total := min(max(data, 1)+parity, n)
+	m = min(parity, total/2)
 	return total - m, m
+}
+
+// NeedsRelayout says whether blob id was stored with another layout than
+// a new blob of its size would get now, after the data and parity counts
+// or the number of nodes changed. Rewriting it as a new blob applies the
+// current layout; reads work either way, since each blob's footer records
+// its own.
+func (e *Engine) NeedsRelayout(ctx context.Context, id engine.BlobID) (bool, error) {
+	f, _, err := e.plan(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	k, m := e.Layout(len(e.P.Active()), f.Size <= e.smallSize())
+	return f.Data != k || f.Parity != m, nil
 }
 
 // Quorum returns how many shards a write must land: a majority of the

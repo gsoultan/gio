@@ -73,6 +73,10 @@ type Server struct {
 	// are refused.
 	KMS     http.Handler
 	KMSKeys *kms.Manager
+	// LayoutEpoch, when set, counts changes of the cluster's erasure
+	// layout. When it moves past the last epoch the gateway finished, the
+	// leader rewrites every blob stored with another layout.
+	LayoutEpoch func() int
 
 	policies         policyCache
 	identityPolicies identityCache
@@ -82,6 +86,7 @@ type Server struct {
 	metrics          *serverMetrics
 
 	lifecycleActions atomic.Int64
+	relayout         relayoutState
 }
 
 func (s *Server) leader() bool { return s.IsLeader == nil || s.IsLeader() }
