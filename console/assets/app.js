@@ -112,6 +112,11 @@ function go(route, extra = {}) {
 }
 
 function readHash() {
+  if (location.hash.startsWith("#sso-error=")) {
+    state.ssoError = decodeURIComponent(location.hash.slice("#sso-error=".length).replace(/\+/g, " "));
+    history.replaceState(null, "", location.pathname);
+    return;
+  }
   const [route, bucket, tab, prefix] = location.hash.slice(1).split("/");
   if (route === "bucket" && bucket) Object.assign(state, { route, bucket: decodeURIComponent(bucket), tab: tab || "objects", prefix: decodeURIComponent(prefix || "") });
   else if (["buckets", "users", "server"].includes(route)) state.route = route;
@@ -138,7 +143,16 @@ async function render() {
 }
 
 function loginView() {
-  const err = h("p", { class: "error-text", role: "alert" });
+  // A failed single sign-on comes back as #sso-error=; it stays shown
+  // until the next sign-in attempt.
+  const err = h("p", { class: "error-text", role: "alert" }, state.ssoError || "");
+  const sso = h("div", { class: "sso" });
+  api("/api/oidc").then((cfg) => {
+    if (!cfg.enabled) return;
+    sso.append(
+      h("button", { class: "primary", type: "button", onclick: () => { location.href = "/api/oidc/login"; } }, `Sign in with ${cfg.name}`),
+      h("div", { class: "or" }, "or use an access key"));
+  }).catch(() => {});
   const ak = h("input", { type: "text", name: "accessKey", autocomplete: "username", required: true, autofocus: true });
   const sk = h("input", { type: "password", name: "secretKey", autocomplete: "current-password", required: true });
   const btn = h("button", { class: "primary", type: "submit" }, "Sign in");
@@ -147,7 +161,7 @@ function loginView() {
     onsubmit: async (e) => {
       e.preventDefault();
       btn.disabled = true;
-      err.textContent = "";
+      err.textContent = state.ssoError = "";
       try {
         state.me = await api("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ accessKey: ak.value.trim(), secretKey: sk.value }) });
         render();
@@ -159,6 +173,7 @@ function loginView() {
   },
     h("h1", {}, "gio console"),
     h("p", {}, "Sign in with an access key and secret key."),
+    sso,
     h("label", {}, "Access key", ak),
     h("label", {}, "Secret key", sk),
     btn, err);
@@ -173,7 +188,8 @@ function sidebar() {
     link("server", "Server"),
     h("div", { class: "who" },
       h("div", {}, "Signed in as"),
-      h("div", { class: "mono" }, state.me.accessKey),
+      h("div", { class: "mono" }, state.me.accessKey.replace(/^oidc:/, "")),
+      state.me.role && h("div", {}, "as role ", h("span", { class: "mono" }, state.me.role.split("/").pop())),
       state.me.admin && h("span", { class: "badge" }, "admin"),
       h("div", {}, h("button", { onclick: async () => { await api("/api/logout", { method: "POST" }).catch(() => {}); state.me = null; render(); } }, "Sign out"))));
 }

@@ -183,15 +183,16 @@ func runServer(args []string) error {
 		}
 	}
 	keyMgr := &kms.Manager{Meta: store, MasterKey: masterKey, Region: *region}
+	stsHandler := &sts.Handler{Verifier: &auth.Verifier{Creds: keys, Sessions: issuer, Service: "sts"},
+		Issuer: issuer, Config: stsCfg, Logger: logger}
 	srv := &s3api.Server{
 		KMSKeys: keyMgr,
 		KMS: &kms.Handler{Verifier: &auth.Verifier{Creds: keys, Sessions: issuer, Service: "kms"},
 			Keys: keyMgr, Logger: logger},
-		Engine:   eng,
-		Meta:     store,
-		Verifier: &auth.Verifier{Creds: keys, Sessions: issuer},
-		STS: &sts.Handler{Verifier: &auth.Verifier{Creds: keys, Sessions: issuer, Service: "sts"},
-			Issuer: issuer, Config: stsCfg, Logger: logger},
+		Engine:            eng,
+		Meta:              store,
+		Verifier:          &auth.Verifier{Creds: keys, Sessions: issuer},
+		STS:               stsHandler,
 		Region:            *region,
 		Logger:            logger,
 		MasterKey:         masterKey,
@@ -255,7 +256,7 @@ func runServer(args []string) error {
 			scheme = "https"
 		}
 		con := &console.Handler{
-			S3: srv, Users: keys, Meta: store, Region: *region, Version: version,
+			S3: srv, Users: keys, Meta: store, Region: *region, Version: version, STS: stsHandler,
 			Endpoint:      scheme + "://" + displayHost(*addr),
 			SecureCookies: *tlsCert != "", Logger: logger,
 			// Derived from the master key, so sessions survive restarts
