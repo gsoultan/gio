@@ -70,8 +70,10 @@ type Bucket struct {
 	// turned off again.
 	ObjectLock *ObjectLock `json:"lock,omitempty"`
 	// ACL is the bucket's access control list. Nil means the owner alone
-	// has FULL_CONTROL.
-	ACL []Grant `json:"acl,omitempty"`
+	// has FULL_CONTROL; an empty list, left by revoking every grant, lists
+	// no grants (the owner keeps its implicit access). JSON keeps the two
+	// apart, so the field has no omitempty.
+	ACL []Grant `json:"acl"`
 	// Ownership is the bucket's object ownership setting:
 	// "BucketOwnerEnforced" disables ACLs. Empty means ACLs are enabled.
 	Ownership string `json:"own,omitempty"`

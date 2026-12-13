@@ -149,6 +149,9 @@ func (s *Server) applyCORS(w http.ResponseWriter, r *http.Request, bucket string
 	if origin == "" || bucket == "" {
 		return
 	}
+	if r.Method == http.MethodOptions {
+		return // the preflight answer sets its own headers
+	}
 	w.Header().Add("Vary", "Origin, Access-Control-Request-Headers, Access-Control-Request-Method")
 	b, err := s.Meta.GetBucket(bucket)
 	if err != nil || b.CORS == "" {
@@ -158,7 +161,13 @@ func (s *Server) applyCORS(w http.ResponseWriter, r *http.Request, bucket string
 	if err != nil {
 		return
 	}
-	if rule, allow := corsMatch(c, origin, r.Method, nil); rule != nil {
+	// Like RGW, a request that names the method it is checking for with
+	// Access-Control-Request-Method is matched on that method.
+	method := r.Header.Get("Access-Control-Request-Method")
+	if method == "" {
+		method = r.Method
+	}
+	if rule, allow := corsMatch(c, origin, method, nil); rule != nil {
 		setCORSHeaders(w.Header(), rule, allow)
 	}
 }

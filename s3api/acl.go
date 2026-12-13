@@ -156,17 +156,19 @@ func (s *Server) aclAllows(req *request, b meta.Bucket, key, action string) bool
 func cannedACL(name, owner string) ([]meta.Grant, error) {
 	own := meta.Grant{Type: granteeUser, ID: owner, Permission: permFullControl}
 	group := func(uri, perm string) meta.Grant { return meta.Grant{Type: granteeGroup, URI: uri, Permission: perm} }
+	// Group grants come first and the owner's last, as RGW and the
+	// conformance suite list them.
 	switch name {
 	case "private", "bucket-owner-full-control", "bucket-owner-read", "aws-exec-read":
 		return []meta.Grant{own}, nil
 	case "public-read":
-		return []meta.Grant{own, group(groupAllUsers, permRead)}, nil
+		return []meta.Grant{group(groupAllUsers, permRead), own}, nil
 	case "public-read-write":
-		return []meta.Grant{own, group(groupAllUsers, permRead), group(groupAllUsers, permWrite)}, nil
+		return []meta.Grant{group(groupAllUsers, permRead), group(groupAllUsers, permWrite), own}, nil
 	case "authenticated-read":
-		return []meta.Grant{own, group(groupAuthUsers, permRead)}, nil
+		return []meta.Grant{group(groupAuthUsers, permRead), own}, nil
 	case "log-delivery-write":
-		return []meta.Grant{own, group(groupLogs, permWrite), group(groupLogs, permReadACP)}, nil
+		return []meta.Grant{group(groupLogs, permWrite), group(groupLogs, permReadACP), own}, nil
 	}
 	return nil, s3err.InvalidArgument.WithMessage("Invalid canned ACL " + name)
 }
@@ -320,8 +322,21 @@ func grantsXML(grants []meta.Grant, ownerID string) []grantXML {
 	if grants == nil {
 		grants = []meta.Grant{{Type: granteeUser, ID: ownerID, Permission: permFullControl}}
 	}
-	out := make([]grantXML, 0, len(grants))
+	// Groups first, then accounts, as RGW lists them; the order of a
+	// stored ACL carries no meaning.
+	ordered := make([]meta.Grant, 0, len(grants))
 	for _, g := range grants {
+		if g.Type == granteeGroup {
+			ordered = append(ordered, g)
+		}
+	}
+	for _, g := range grants {
+		if g.Type != granteeGroup {
+			ordered = append(ordered, g)
+		}
+	}
+	out := make([]grantXML, 0, len(grants))
+	for _, g := range ordered {
 		gx := granteeXML{XMLNSXsi: xsiNS, Type: g.Type, URI: g.URI, EmailAddress: g.Email}
 		if g.Type == granteeUser {
 			gx.ID, gx.DisplayName = g.ID, g.ID

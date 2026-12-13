@@ -449,7 +449,21 @@ func (s *Server) loadObject(w http.ResponseWriter, req *request, bucket, key, ve
 
 func (s *Server) getObject(w http.ResponseWriter, req *request, head bool) error {
 	vid := req.query.Get("versionId")
+	if req.Header.Get(hdrSSE) != "" {
+		// S3 refuses encryption headers on reads: the stored object says
+		// how it is encrypted.
+		return s3err.InvalidArgument.WithMessage("x-amz-server-side-encryption header is not supported for this operation.")
+	}
 	b, err := s.bucketFor(req, req.bucket, req.key, versionedAction(req, actGetObject, actGetObjectVersion))
+	if errors.Is(err, s3err.AccessDenied) && vid == "" && s.Meta != nil {
+		// As in S3, a caller who may list the bucket learns that a key
+		// does not exist instead of being denied.
+		cb, _ := s.cacheFor(req.bucket)
+		if _, gerr := s.Meta.GetObject(req.bucket, req.key, ""); errors.Is(gerr, meta.ErrObjectNotFound) &&
+			cb == nil && s.allowed(req, b, "", actListBucket) == nil {
+			return s3err.NoSuchKey
+		}
+	}
 	if err != nil {
 		return err
 	}

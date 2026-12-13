@@ -3,15 +3,16 @@
 # a freshly built gio server, and write a summary to s3-tests-report.txt.
 #
 # Features gio does not implement yet are excluded by pytest marker. Many
-# remaining tests still touch unimplemented features (ACLs, versioning,
-# POST uploads, CORS), so the script does not require every test to pass.
+# remaining tests still touch unimplemented features (browser POST uploads,
+# public access blocks, object-writer ownership) or RGW-specific behavior,
+# so the script does not require every test to pass.
 # It fails only when fewer than MIN_PASSED tests pass, which catches
 # regressions. Raise MIN_PASSED as features land.
 set -euo pipefail
 
 S3_TESTS_REF="${S3_TESTS_REF:-5b3987116eca0b4b8fa57d6b10f3db57bab196b6}"
 PORT="${PORT:-9124}"
-MIN_PASSED="${MIN_PASSED:-345}"
+MIN_PASSED="${MIN_PASSED:-425}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="${WORK:-$(mktemp -d)}"
 report="$root/s3-tests-report.txt"
@@ -49,6 +50,8 @@ email = main@example.com
 api_name = default
 access_key = s3testmain00000
 secret_key = s3testmainsecret0000000000000000
+kms_keyid = alias/testkey-1
+kms_keyid2 = alias/testkey-2
 
 [s3 alt]
 display_name = s3testalt000000
@@ -91,6 +94,16 @@ GIO_ACCESS_KEY=s3testmain00000 GIO_SECRET_KEY=s3testmainsecret0000000000000000 \
 gio_pid=$!
 trap 'kill $gio_pid 2>/dev/null || true' EXIT
 sleep 1
+
+# SSE-KMS tests name two keys; create them in gio's built-in KMS.
+"$work/venv/bin/python" -I - "http://127.0.0.1:$PORT" <<'EOF'
+import sys, boto3
+kms = boto3.client("kms", endpoint_url=sys.argv[1], region_name="us-east-1",
+                   aws_access_key_id="s3testmain00000", aws_secret_access_key="s3testmainsecret0000000000000000")
+for name in ("testkey-1", "testkey-2"):
+    key = kms.create_key(Description=name)["KeyMetadata"]["KeyId"]
+    kms.create_alias(AliasName="alias/" + name, TargetKeyId=key)
+EOF
 
 # Not implemented yet; see the roadmap. Remove a marker when its feature lands.
 excluded="lifecycle_expiration or lifecycle_transition or s3website \
