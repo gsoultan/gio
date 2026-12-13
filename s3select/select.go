@@ -1,5 +1,5 @@
-// Package s3select runs S3 Select queries: SQL over CSV and JSON objects,
-// with results sent as an AWS event stream.
+// Package s3select runs S3 Select queries: SQL over CSV, JSON and Parquet
+// objects, with results sent as an AWS event stream.
 package s3select
 
 import (
@@ -120,10 +120,18 @@ func ParseRequest(r io.Reader) (*Request, error) {
 		}
 	}
 	if q.Input.Parquet != nil {
-		return nil, reqErr("NotImplemented", "Parquet input is not supported.")
+		n++
+		switch strings.ToUpper(q.Input.CompressionType) {
+		case "", "NONE":
+		default:
+			return nil, reqErr("InvalidCompressionFormat", "Parquet objects are compressed by column; CompressionType must be NONE.")
+		}
+		if q.ScanRange != nil {
+			return nil, reqErr("UnsupportedScanRangeInput", "Scan ranges are not supported for Parquet input.")
+		}
 	}
 	if n != 1 {
-		return nil, reqErr("InvalidDataSource", "Specify exactly one of CSV or JSON input.")
+		return nil, reqErr("InvalidDataSource", "Specify exactly one of CSV, JSON or Parquet input.")
 	}
 	if (q.Output.CSV == nil) == (q.Output.JSON == nil) {
 		return nil, reqErr("InvalidDataSource", "Specify exactly one of CSV or JSON output.")
@@ -233,13 +241,23 @@ func (q *Request) Run(ctx context.Context, src io.Reader, start int64, w io.Writ
 // scan feeds records to out until the input, the scan range or the LIMIT
 // ends.
 func (q *Request) scan(ctx context.Context, in io.Reader, start int64, out *resultWriter, scanned *counter) error {
-	qq := q.query
-	if qq.Limit == 0 && !qq.aggregate {
-		return nil
-	}
 	end := int64(-1)
 	if q.ScanRange != nil && q.ScanRange.End != nil {
 		end = *q.ScanRange.End
+	}
+	return q.scanWith(ctx, out, func(handle func(record) (bool, error)) error {
+		if q.Input.CSV != nil {
+			return q.scanCSV(in, start, end, handle)
+		}
+		return q.scanJSON(in, start, end, handle)
+	})
+}
+
+// scanWith runs the query over the records source produces.
+func (q *Request) scanWith(ctx context.Context, out *resultWriter, source func(handle func(record) (bool, error)) error) error {
+	qq := q.query
+	if qq.Limit == 0 && !qq.aggregate {
+		return nil
 	}
 	emitted := int64(0)
 	lastPing := time.Now()
@@ -278,13 +296,7 @@ func (q *Request) scan(ctx context.Context, in io.Reader, start int64, out *resu
 		emitted++
 		return qq.Limit < 0 || emitted < qq.Limit, nil
 	}
-	var err error
-	if q.Input.CSV != nil {
-		err = q.scanCSV(in, start, end, handle)
-	} else {
-		err = q.scanJSON(in, start, end, handle)
-	}
-	if err != nil {
+	if err := source(handle); err != nil {
 		return err
 	}
 	if qq.aggregate {
