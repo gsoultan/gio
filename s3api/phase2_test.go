@@ -520,7 +520,7 @@ func TestLifecycle(t *testing.T) {
 		t.Fatal("current version of keep/b lost")
 	}
 
-	bad := `<LifecycleConfiguration><Rule><ID>t</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Transition><Days>30</Days><StorageClass>GLACIER</StorageClass></Transition></Rule></LifecycleConfiguration>`
+	bad := `<LifecycleConfiguration><Rule><ID>t</ID><Status>Enabled</Status><Filter><Prefix></Prefix></Filter><Transition><Days>30</Days><StorageClass>COLD</StorageClass></Transition></Rule></LifecycleConfiguration>`
 	req, _ := http.NewRequest(http.MethodPut, e.srv.URL+"/lifecycle?lifecycle", strings.NewReader(bad))
 	signRequest(t, req, []byte(bad))
 	resp, err := http.DefaultClient.Do(req)
@@ -528,8 +528,8 @@ func TestLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusNotImplemented {
-		t.Fatalf("transition rule: %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("transition to an unknown tier: %d", resp.StatusCode)
 	}
 	if _, err := e.client.DeleteBucketLifecycle(ctx, &s3.DeleteBucketLifecycleInput{Bucket: aws.String("lifecycle")}); err != nil {
 		t.Fatal(err)

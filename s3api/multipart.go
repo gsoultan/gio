@@ -271,7 +271,7 @@ func (s *Server) completeMultipartUpload(w http.ResponseWriter, req *request) er
 	if err != nil {
 		return err
 	}
-	s.freeBlobs(replaced.Blobs()...)
+	s.release(replaced)
 	for _, p := range unused {
 		s.freeBlobs(p.Blob)
 	}

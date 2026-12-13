@@ -203,7 +203,7 @@ func (s *Server) fetchUpstream(ctx context.Context, req *request, b meta.Bucket,
 		}
 		return err
 	}
-	s.freeBlobs(replaced.Blobs()...)
+	s.release(replaced)
 	s.log().Info("cache filled", "bucket", b.Name, "key", req.key, "size", blob.size)
 	return nil
 }

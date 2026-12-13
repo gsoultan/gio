@@ -258,7 +258,7 @@ func (s *Server) putObject(w http.ResponseWriter, req *request) error {
 		s.freeBlobs(blob.id)
 		return err
 	}
-	s.freeBlobs(replaced.Blobs()...)
+	s.release(replaced)
 	checksumHeaders(w, req)
 	s.writeHeaders(w, b, obj)
 	w.Header().Set("ETag", quoteETag(obj.ETag))
@@ -289,7 +289,7 @@ func (s *Server) objectReader(ctx context.Context, o meta.Object, start, end int
 	pr, pw := io.Pipe()
 	go func() {
 		var off int64
-		for _, seg := range o.Segments {
+		for i, seg := range o.Segments {
 			segStart, segEnd := off, off+seg.Size-1
 			off += seg.Size
 			if segEnd < start || segStart > end {
@@ -300,11 +300,10 @@ func (s *Server) objectReader(ctx context.Context, o meta.Object, start, end int
 			var rc io.ReadCloser
 			var err error
 			if dataKey != nil {
-				blob := seg.Blob
-				fetch := func(off, n int64) (io.ReadCloser, error) { return s.Engine.Get(ctx, blob, off, n) }
+				fetch := func(off, n int64) (io.ReadCloser, error) { return s.storedSegment(ctx, &o, i, off, n) }
 				rc, err = sse.NewDecryptReader(fetch, dataKey, seg.Nonce, seg.Size, from, to)
 			} else {
-				rc, err = s.Engine.Get(ctx, seg.Blob, from, to-from+1)
+				rc, err = s.storedSegment(ctx, &o, i, from, to-from+1)
 			}
 			if err != nil {
 				pw.CloseWithError(err)
@@ -565,9 +564,7 @@ func (s *Server) deleteVersion(bucket, key, versionID string, cond meta.Precondi
 	if err != nil {
 		return res, err
 	}
-	if res.Removed != nil && !res.Removed.DeleteMarker {
-		s.freeBlobs(res.Removed.Blobs()...)
-	}
+	s.release(res.Removed)
 	return res, nil
 }
 
@@ -820,7 +817,7 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 		s.freeBlobs(blob.id)
 		return err
 	}
-	s.freeBlobs(replaced.Blobs()...)
+	s.release(replaced)
 	s.writeHeaders(w, b, obj)
 	return writeXML(w, http.StatusOK, struct {
 		XMLName      xml.Name `xml:"CopyObjectResult"`

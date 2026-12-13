@@ -218,7 +218,7 @@ func (s *Server) route(r *http.Request) (bucket, key string) {
 var unsupportedSubresources = []string{
 	"accelerate", "analytics", "attributes",
 	"intelligent-tiering", "inventory", "logging",
-	"metrics", "publicAccessBlock", "requestPayment", "torrent",
+	"metrics", "publicAccessBlock", "requestPayment", "restore", "torrent",
 }
 
 func (req *request) has(q string) bool { return req.query.Has(q) }
