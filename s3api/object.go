@@ -223,6 +223,21 @@ func (s *Server) putObject(w http.ResponseWriter, req *request) error {
 	if err != nil {
 		return err
 	}
+	acl, err := newObjectACL(req, b)
+	if err != nil {
+		return err
+	}
+	class, err := storageClass(req.Header)
+	if err != nil {
+		return err
+	}
+	redirect, err := websiteRedirect(req.Header)
+	if err != nil {
+		return err
+	}
+	if redirect != "" {
+		headers[hdrWebsiteRedirect] = redirect
+	}
 	body, err := bodyReader(req, length)
 	if err != nil {
 		return err
@@ -235,7 +250,7 @@ func (s *Server) putObject(w http.ResponseWriter, req *request) error {
 		Bucket: req.bucket, Key: req.key, Size: blob.size, ETag: engine.MD5Hex(blob.md5),
 		Modified: s.now(), Owner: b.Owner,
 		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
-		Segments: []meta.Segment{blob.segment()}, Lock: lock,
+		Segments: []meta.Segment{blob.segment()}, Lock: lock, ACL: acl, StorageClass: class,
 	}
 	s.markReplication(req, b, obj)
 	replaced, err := s.Meta.PutObject(obj, cond)
@@ -406,6 +421,9 @@ func setObjectHeaders(w http.ResponseWriter, o meta.Object) {
 	}
 	if o.PartCount > 0 {
 		h.Set("X-Amz-Mp-Parts-Count", strconv.Itoa(o.PartCount))
+	}
+	if o.StorageClass != "" {
+		h.Set("X-Amz-Storage-Class", o.StorageClass)
 	}
 }
 
@@ -724,7 +742,9 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 	tagDirective := strings.ToUpper(req.Header.Get("X-Amz-Tagging-Directive"))
 	changesEncryption := req.Header.Get(hdrSSE) != "" || req.Header.Get(hdrSSECAlgo) != "" ||
 		(src.SSE != nil && src.SSE.Algorithm == sseC)
-	if src.Bucket == req.bucket && src.Key == req.key && metaDirective != "REPLACE" && tagDirective != "REPLACE" && !changesEncryption {
+	changesClass := req.Header.Get("X-Amz-Storage-Class") != "" && req.Header.Get("X-Amz-Storage-Class") != src.StorageClass
+	if src.Bucket == req.bucket && src.Key == req.key && metaDirective != "REPLACE" && tagDirective != "REPLACE" &&
+		!changesEncryption && !changesClass && req.Header.Get(hdrWebsiteRedirect) == "" {
 		return s3err.InvalidRequest.WithMessage("This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.")
 	}
 	headers, userMeta, tags := src.Headers, src.UserMeta, src.Tags
@@ -758,6 +778,23 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 	if err != nil {
 		return err
 	}
+	acl, err := newObjectACL(req, b)
+	if err != nil {
+		return err
+	}
+	class, err := storageClass(req.Header)
+	if err != nil {
+		return err
+	}
+	if metaDirective == "REPLACE" {
+		redirect, err := websiteRedirect(req.Header)
+		if err != nil {
+			return err
+		}
+		if redirect != "" {
+			headers[hdrWebsiteRedirect] = redirect
+		}
+	}
 
 	var rc io.ReadCloser = io.NopCloser(strings.NewReader(""))
 	if src.Size > 0 {
@@ -773,7 +810,7 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 		Modified: s.now(), Owner: b.Owner,
 		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
 		Segments: []meta.Segment{blob.segment()},
-		Event:    meta.EventCopy, Lock: lock,
+		Event:    meta.EventCopy, Lock: lock, ACL: acl, StorageClass: class,
 	}
 	s.markReplication(req, b, obj)
 	replaced, err := s.Meta.PutObject(obj, cond)

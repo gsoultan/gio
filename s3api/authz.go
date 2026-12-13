@@ -148,7 +148,8 @@ func conditionContext(req *request, key string) map[string][]string {
 	}
 	set("s3:versionid", q.Get("versionId"))
 	for _, h := range []string{"x-amz-server-side-encryption", "x-amz-server-side-encryption-customer-algorithm",
-		"x-amz-acl", "x-amz-copy-source", "x-amz-metadata-directive", "x-amz-content-sha256", "x-amz-storage-class"} {
+		"x-amz-acl", "x-amz-grant-read", "x-amz-grant-write", "x-amz-grant-read-acp", "x-amz-grant-write-acp",
+		"x-amz-grant-full-control", "x-amz-server-side-encryption-aws-kms-key-id", "x-amz-copy-source", "x-amz-metadata-directive", "x-amz-content-sha256", "x-amz-storage-class"} {
 		set("s3:"+h, req.Header.Get(h))
 	}
 	if raw := req.Header.Get("X-Amz-Tagging"); raw != "" {
@@ -219,6 +220,8 @@ func (s *Server) allowed(req *request, b meta.Bucket, key, action string) error 
 	case decision == policy.Deny:
 		return s3err.AccessDenied
 	case isOwner, decision == policy.Allow:
+		return nil
+	case s.aclAllows(req, b, key, action):
 		return nil
 	}
 	return s3err.AccessDenied

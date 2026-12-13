@@ -191,11 +191,9 @@ func (s *Server) route(r *http.Request) (bucket, key string) {
 // Subresources gio does not implement yet. Requests for them get a clean
 // NotImplemented error instead of being mistaken for a plain object call.
 var unsupportedSubresources = []string{
-	"accelerate", "acl", "analytics", "attributes", "cors",
+	"accelerate", "analytics", "attributes",
 	"intelligent-tiering", "inventory", "logging",
-	"metrics", "ownershipControls",
-	"publicAccessBlock", "requestPayment",
-	"restore", "torrent", "website",
+	"metrics", "publicAccessBlock", "requestPayment", "torrent",
 }
 
 func (req *request) has(q string) bool { return req.query.Has(q) }
@@ -209,11 +207,17 @@ func (s *Server) dispatch(w http.ResponseWriter, req *request) error {
 	}
 	for _, sub := range unsupportedSubresources {
 		if req.has(sub) {
-			if sub == "acl" && req.Method == http.MethodGet {
-				return s.getACL(w, req)
-			}
 			return s3err.NotImplemented.WithMessage("The " + sub + " subresource is not implemented.")
 		}
+	}
+	if req.has("acl") {
+		switch req.Method {
+		case http.MethodGet:
+			return s.getACL(w, req)
+		case http.MethodPut:
+			return s.putACL(w, req)
+		}
+		return s3err.MethodNotAllowed
 	}
 	if req.key == "" {
 		return s.dispatchBucket(w, req)
@@ -239,6 +243,8 @@ func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 			return s.putBucketReplication(w, req)
 		case req.has("object-lock"):
 			return s.putObjectLockConfiguration(w, req)
+		case req.has("ownershipControls"):
+			return s.putOwnershipControls(w, req)
 		case req.has("tagging"):
 			return s3err.NotImplemented
 		}
@@ -255,6 +261,8 @@ func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 			return s.deleteBucketLifecycle(w, req)
 		case req.has("replication"):
 			return s.deleteBucketReplication(w, req)
+		case req.has("ownershipControls"):
+			return s.deleteOwnershipControls(w, req)
 		case req.has("tagging"):
 			return s3err.NotImplemented
 		}
@@ -279,6 +287,8 @@ func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 			return s.getBucketReplication(w, req)
 		case req.has("object-lock"):
 			return s.getObjectLockConfiguration(w, req)
+		case req.has("ownershipControls"):
+			return s.getOwnershipControls(w, req)
 		case req.has("uploads"):
 			return s.listMultipartUploads(w, req)
 		case req.has("versions"):

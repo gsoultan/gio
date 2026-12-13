@@ -65,5 +65,8 @@ var (
 	ConditionalRequestConflict        = def("ConditionalRequestConflict", http.StatusConflict, "A conflicting operation occurred. Retry the request.")
 	RequestTimeTooSkewed              = def("RequestTimeTooSkewed", http.StatusForbidden, "The difference between the request time and the server's time is too large.")
 	SignatureDoesNotMatch             = def("SignatureDoesNotMatch", http.StatusForbidden, "The request signature we calculated does not match the signature you provided. Check your key and signing method.")
+	MalformedACLError                 = def("MalformedACLError", http.StatusBadRequest, "The XML you provided was not well-formed or did not validate against our published schema.")
+	UnexpectedContent                 = def("UnexpectedContent", http.StatusBadRequest, "This request does not support content.")
+	InvalidStorageClass               = def("InvalidStorageClass", http.StatusBadRequest, "The storage class you specified is not valid.")
 	XAmzContentSHA256Mismatch         = def("XAmzContentSHA256Mismatch", http.StatusBadRequest, "The provided 'x-amz-content-sha256' header does not match what was computed.")
 )

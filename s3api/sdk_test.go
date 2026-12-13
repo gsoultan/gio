@@ -725,9 +725,9 @@ func TestUnsupportedFeatures(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	e.mkBucket("nimpl")
-	_, err := e.client.GetBucketCors(ctx, &s3.GetBucketCorsInput{Bucket: aws.String("nimpl")})
+	_, err := e.client.GetBucketAccelerateConfiguration(ctx, &s3.GetBucketAccelerateConfigurationInput{Bucket: aws.String("nimpl")})
 	if errCode(err) != "NotImplemented" {
-		t.Fatalf("cors: %v", err)
+		t.Fatalf("accelerate: %v", err)
 	}
 	v, err := e.client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String("nimpl")})
 	if err != nil || v.Status != "" {

@@ -44,10 +44,25 @@ func (s *Server) createMultipartUpload(w http.ResponseWriter, req *request) erro
 	if err != nil {
 		return err
 	}
+	acl, err := newObjectACL(req, b)
+	if err != nil {
+		return err
+	}
+	class, err := storageClass(req.Header)
+	if err != nil {
+		return err
+	}
+	redirect, err := websiteRedirect(req.Header)
+	if err != nil {
+		return err
+	}
+	if redirect != "" {
+		headers[hdrWebsiteRedirect] = redirect
+	}
 	u := meta.Upload{Lock: lock,
 		Bucket: req.bucket, Key: req.key, ID: newUploadID(),
 		Owner: b.Owner, Initiated: s.now(),
-		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
+		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc, ACL: acl, StorageClass: class,
 	}
 	if err := s.Meta.CreateUpload(u); err != nil {
 		return err
@@ -249,6 +264,7 @@ func (s *Server) completeMultipartUpload(w http.ResponseWriter, req *request) er
 		Modified: s.now(), Owner: b.Owner,
 		Headers: u.Headers, UserMeta: u.UserMeta, Tags: u.Tags, SSE: u.SSE,
 		Segments: segments, PartCount: len(used), Event: meta.EventCompleteMultipart, Lock: u.Lock,
+		ACL: u.ACL, StorageClass: u.StorageClass,
 	}
 	s.markReplication(req, b, obj)
 	replaced, unused, err := s.Meta.CompleteUpload(req.bucket, req.key, uploadID, used, obj, cond)
@@ -332,7 +348,7 @@ func (s *Server) listParts(w http.ResponseWriter, req *request) error {
 	out.Xmlns = xmlns
 	out.Bucket, out.Key, out.UploadID = req.bucket, req.key, uploadID
 	out.Initiator, out.Owner = ownerOf(u.Owner), ownerOf(u.Owner)
-	out.StorageClass = "STANDARD"
+	out.StorageClass = classOf(&meta.Object{StorageClass: u.StorageClass})
 	out.PartNumberMarker = marker
 	out.MaxParts = maxP
 	out.IsTruncated = truncated
@@ -402,7 +418,7 @@ func (s *Server) listMultipartUploads(w http.ResponseWriter, req *request) error
 		out.NextUploadIDMarker = res.NextIDMarker
 	}
 	for _, u := range res.Uploads {
-		out.Uploads = append(out.Uploads, uploadXML{enc(u.Key), u.ID, ownerOf(u.Owner), ownerOf(u.Owner), "STANDARD", isoTime(u.Initiated)})
+		out.Uploads = append(out.Uploads, uploadXML{enc(u.Key), u.ID, ownerOf(u.Owner), ownerOf(u.Owner), classOf(&meta.Object{StorageClass: u.StorageClass}), isoTime(u.Initiated)})
 	}
 	out.CommonPrefixes = prefixes(res.CommonPrefixes, enc)
 	return writeXML(w, http.StatusOK, out)
