@@ -193,8 +193,8 @@ func (s *Bolt) ForEachBlob(fn func(id engine.BlobID) error) error {
 				if err := json.Unmarshal(raw, &o); err != nil {
 					return err
 				}
-				for _, seg := range o.Segments {
-					if err := fn(seg.Blob); err != nil {
+				for _, id := range o.Blobs() {
+					if err := fn(id); err != nil {
 						return err
 					}
 				}

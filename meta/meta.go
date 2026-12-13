@@ -69,6 +69,33 @@ type Bucket struct {
 	// ObjectLock is set on buckets with Object Lock enabled. It cannot be
 	// turned off again.
 	ObjectLock *ObjectLock `json:"lock,omitempty"`
+	// ACL is the bucket's access control list. Nil means the owner alone
+	// has FULL_CONTROL; an empty list, left by revoking every grant, lists
+	// no grants (the owner keeps its implicit access). JSON keeps the two
+	// apart, so the field has no omitempty.
+	ACL []Grant `json:"acl"`
+	// Ownership is the bucket's object ownership setting:
+	// "BucketOwnerEnforced" disables ACLs. Empty means ACLs are enabled.
+	Ownership string `json:"own,omitempty"`
+	// CORS is the CORS configuration, as S3 XML.
+	CORS string `json:"cors,omitempty"`
+	// Website is the static website configuration, as S3 XML.
+	Website string `json:"web,omitempty"`
+	// KMSKey is the default SSE-KMS key id when Encryption is "aws:kms".
+	KMSKey string `json:"kms,omitempty"`
+	// BucketKey records BucketKeyEnabled from the encryption configuration.
+	BucketKey bool `json:"bkey,omitempty"`
+}
+
+// Grant gives a grantee one ACL permission.
+type Grant struct {
+	// Type is "CanonicalUser" (ID is an account), "Group" (URI) or
+	// "AmazonCustomerByEmail" (Email).
+	Type       string `json:"t"`
+	ID         string `json:"id,omitempty"`
+	URI        string `json:"uri,omitempty"`
+	Email      string `json:"email,omitempty"`
+	Permission string `json:"p"`
 }
 
 // Object Lock retention modes.
@@ -133,6 +160,12 @@ type SSE struct {
 	SealedKey []byte `json:"key"`
 	// KeyMD5 is the base64 MD5 of the customer key, for SSE-C responses.
 	KeyMD5 string `json:"kmd5,omitempty"`
+	// KMSKey is the KMS key id that sealed the data key, for SSE-KMS.
+	KMSKey string `json:"kms,omitempty"`
+	// Context is the SSE-KMS encryption context, as JSON.
+	Context string `json:"ctx,omitempty"`
+	// BucketKey echoes x-amz-server-side-encryption-bucket-key-enabled.
+	BucketKey bool `json:"bkey,omitempty"`
 }
 
 // Object is the record for one object version, or a delete marker.
@@ -165,15 +198,46 @@ type Object struct {
 	Replication string `json:"repl,omitempty"`
 	// Lock is the version's Object Lock retention and legal hold.
 	Lock Retention `json:"lock,omitzero"`
+	// ACL is the version's access control list. Nil means the owner alone
+	// has FULL_CONTROL.
+	ACL []Grant `json:"acl,omitempty"`
+	// StorageClass is the version's storage class. Empty means STANDARD.
+	StorageClass string `json:"sc,omitempty"`
+	// Tier is set when lifecycle moved the version's bytes to a remote
+	// tier. Its segments then have no local blobs.
+	Tier *TierRef `json:"tier,omitempty"`
+	// Upstream records, for a copy in a pull-through cache bucket, the
+	// upstream ETag and when the copy was last checked against it.
+	Upstream *UpstreamRef `json:"up,omitempty"`
 
 	// Event names the operation that wrote this version, for the change
 	// log, such as EventCopy. Empty means EventPut. It is not stored.
 	Event string `json:"-"`
 }
 
-// Blobs returns the engine blobs the object references.
+// TierRef locates a version's bytes in a remote storage tier: the stored
+// (possibly encrypted) segments, one after another, in one remote object.
+type TierRef struct {
+	// Name is the tier, as the targets file names it.
+	Name string `json:"name"`
+	// Key is the remote object key.
+	Key string `json:"key"`
+	// Offsets are where each segment's stored bytes start in the remote
+	// object, and Sizes how long they are.
+	Offsets []int64 `json:"off"`
+	Sizes   []int64 `json:"sz"`
+}
+
+// UpstreamRef ties a pull-through cache copy to its upstream object.
+type UpstreamRef struct {
+	ETag    string    `json:"etag"`
+	Checked time.Time `json:"checked"`
+}
+
+// Blobs returns the engine blobs the object references. A version moved
+// to a remote tier references none.
 func (o *Object) Blobs() []engine.BlobID {
-	if o == nil {
+	if o == nil || o.Tier != nil {
 		return nil
 	}
 	ids := make([]engine.BlobID, len(o.Segments))
@@ -197,6 +261,9 @@ type Upload struct {
 	SSE *SSE `json:"sse,omitempty"`
 	// Lock is applied to the object when the upload completes.
 	Lock Retention `json:"lock,omitzero"`
+	// ACL and StorageClass are applied to the object when it completes.
+	ACL          []Grant `json:"acl,omitempty"`
+	StorageClass string  `json:"sc,omitempty"`
 }
 
 // Part is one uploaded part of a multipart upload.

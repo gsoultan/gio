@@ -54,11 +54,30 @@ func (s *Server) createBucket(w http.ResponseWriter, req *request) error {
 		}
 	}
 	bk := meta.Bucket{Name: req.bucket, Owner: req.auth.Creds.Owner, Created: s.now()}
+	switch own := req.Header.Get("X-Amz-Object-Ownership"); own {
+	case "":
+	case ownershipEnforced, ownershipPreferred, ownershipWriter:
+		bk.Ownership = own
+	default:
+		return s3err.InvalidArgument.WithMessage("Invalid x-amz-object-ownership header: " + own)
+	}
+	grants, set, err := headerACL(req.Header, bk.Owner)
+	if err != nil {
+		return err
+	}
+	if set {
+		if bk.Ownership == ownershipEnforced && !ownerOnlyACL(grants, bk.Owner) {
+			return errACLNotSupported
+		}
+		if bk.Ownership != ownershipEnforced {
+			bk.ACL = grants
+		}
+	}
 	if strings.EqualFold(req.Header.Get("X-Amz-Bucket-Object-Lock-Enabled"), "true") {
 		// Object Lock needs versioning, which then stays enabled.
 		bk.Versioning, bk.ObjectLock = meta.VersioningEnabled, &meta.ObjectLock{}
 	}
-	err := s.Meta.CreateBucket(bk)
+	err = s.Meta.CreateBucket(bk)
 	if errors.Is(err, meta.ErrBucketExists) {
 		if b, gerr := s.Meta.GetBucket(req.bucket); gerr == nil && b.Owner != req.auth.Creds.Owner {
 			return bucketAlreadyExists
@@ -252,15 +271,21 @@ func urlEncodeKey(s string) string {
 }
 
 func (s *Server) listPage(req *request, after string, maxKeys int) (meta.ListResult, error) {
-	if _, err := s.bucketFor(req, req.bucket, "", actListBucket); err != nil {
+	b, err := s.bucketFor(req, req.bucket, "", actListBucket)
+	if err != nil {
 		return meta.ListResult{}, err
 	}
-	return s.Meta.ListObjects(req.bucket, meta.ListOptions{
+	opts := meta.ListOptions{
 		Prefix:    req.query.Get("prefix"),
 		Delimiter: req.query.Get("delimiter"),
 		After:     after,
 		MaxKeys:   maxKeys,
-	})
+	}
+	res, err := s.Meta.ListObjects(req.bucket, opts)
+	if err != nil || maxKeys == 0 {
+		return res, err
+	}
+	return s.listUpstream(req.Context(), b, opts, res)
 }
 
 func contents(objs []meta.Object, enc func(string) string, withOwner bool) []contentXML {
@@ -271,7 +296,7 @@ func contents(objs []meta.Object, enc func(string) string, withOwner bool) []con
 			LastModified: isoTime(o.Modified),
 			ETag:         quoteETag(o.ETag),
 			Size:         o.Size,
-			StorageClass: "STANDARD",
+			StorageClass: classOf(&o),
 		}
 		if withOwner {
 			out[i].Owner = ownerOf(o.Owner)
@@ -465,7 +490,7 @@ func (s *Server) listObjectVersions(w http.ResponseWriter, req *request) error {
 		} else {
 			size := o.Size
 			e.XMLName.Local = "Version"
-			e.ETag, e.Size, e.StorageClass = quoteETag(o.ETag), &size, "STANDARD"
+			e.ETag, e.Size, e.StorageClass = quoteETag(o.ETag), &size, classOf(&o)
 		}
 		out.Entries = append(out.Entries, e)
 	}

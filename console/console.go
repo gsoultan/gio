@@ -27,6 +27,7 @@ import (
 	"github.com/gsoultan/gio/auth"
 	"github.com/gsoultan/gio/meta"
 	"github.com/gsoultan/gio/s3api"
+	"github.com/gsoultan/gio/sts"
 	"github.com/gsoultan/gio/users"
 )
 
@@ -40,8 +41,11 @@ const (
 
 // Handler is the console's http.Handler.
 type Handler struct {
-	S3     *s3api.Server
-	Users  *users.Store
+	S3    *s3api.Server
+	Users *users.Store
+	// STS, when its config has a console section, lets people sign in
+	// with an OpenID Connect provider as an STS role.
+	STS    *sts.Handler
 	Meta   meta.Store
 	Region string
 	// Endpoint is the S3 URL shown to users, such as http://host:9000.
@@ -93,6 +97,9 @@ func (h *Handler) init() {
 	})
 	m.HandleFunc("POST /api/login", h.login)
 	m.HandleFunc("POST /api/logout", h.logout)
+	m.HandleFunc("GET /api/oidc", h.oidcConfig)
+	m.HandleFunc("GET /api/oidc/login", h.oidcLogin)
+	m.HandleFunc("GET /api/oidc/callback", h.oidcCallback)
 	m.HandleFunc("GET /api/session", h.withUser(h.session))
 	m.HandleFunc("GET /api/overview", h.withUser(h.overview))
 	m.HandleFunc("GET /api/users", h.withAdmin(h.listUsers))
@@ -138,28 +145,29 @@ func (h *Handler) sign(ak string, exp time.Time) string {
 	return payload + "." + base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 }
 
-// verify returns the access key in a valid, unexpired cookie value.
-func (h *Handler) verify(v string) (string, bool) {
+// verify returns the access key and expiry in a valid, unexpired cookie
+// value.
+func (h *Handler) verify(v string) (string, time.Time, bool) {
 	payload, sig, ok := strings.Cut(v, ".")
 	if !ok {
-		return "", false
+		return "", time.Time{}, false
 	}
 	m := hmac.New(sha256.New, h.SessionKey)
 	m.Write([]byte(payload))
 	want := base64.RawURLEncoding.EncodeToString(m.Sum(nil))
 	if subtle.ConstantTimeCompare([]byte(sig), []byte(want)) != 1 {
-		return "", false
+		return "", time.Time{}, false
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(payload)
 	if err != nil {
-		return "", false
+		return "", time.Time{}, false
 	}
 	ak, expStr, ok := strings.Cut(string(raw), "|")
 	exp, err := strconv.ParseInt(expStr, 10, 64)
 	if !ok || err != nil || time.Now().Unix() > exp {
-		return "", false
+		return "", time.Time{}, false
 	}
-	return ak, true
+	return ak, time.Unix(exp, 0), true
 }
 
 type userHandler func(w http.ResponseWriter, r *http.Request, c auth.Credentials)
@@ -173,9 +181,18 @@ func (h *Handler) withUser(next userHandler) http.HandlerFunc {
 			writeJSONError(w, http.StatusUnauthorized, "not signed in")
 			return
 		}
-		ak, ok := h.verify(ck.Value)
+		ak, exp, ok := h.verify(ck.Value)
 		if !ok {
 			writeJSONError(w, http.StatusUnauthorized, "session expired")
+			return
+		}
+		if strings.HasPrefix(ak, oidcPrefix) {
+			c, ok := h.oidcUser(ak, exp)
+			if !ok {
+				writeJSONError(w, http.StatusUnauthorized, "your sign-in role no longer exists")
+				return
+			}
+			next(w, r, c)
 			return
 		}
 		c, ok := h.Users.Lookup(ak)
@@ -229,7 +246,11 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func sessionInfo(c auth.Credentials) map[string]any {
-	return map[string]any{"accessKey": c.AccessKey, "owner": c.Owner, "admin": c.Admin}
+	out := map[string]any{"accessKey": c.AccessKey, "owner": c.Owner, "admin": c.Admin}
+	if c.Session != nil {
+		out["role"] = c.Session.Role
+	}
+	return out
 }
 
 func (h *Handler) session(w http.ResponseWriter, r *http.Request, c auth.Credentials) {

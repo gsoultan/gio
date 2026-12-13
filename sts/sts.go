@@ -19,6 +19,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +33,36 @@ import (
 type Config struct {
 	Providers []*Provider `json:"providers,omitempty"`
 	Roles     []*Role     `json:"roles,omitempty"`
+	// Console lets people sign in to the admin console with an OIDC
+	// provider, as one of the listed roles.
+	Console *ConsoleLogin `json:"console,omitempty"`
+}
+
+// ConsoleLogin configures OIDC sign-in to the admin console with the
+// authorization code flow and PKCE. The ID token the provider returns
+// must satisfy the webIdentity trust of one of Roles; the console session
+// then acts as that role, as AssumeRoleWithWebIdentity would.
+type ConsoleLogin struct {
+	// Issuer names one of the configured providers.
+	Issuer string `json:"issuer"`
+	// ClientID and ClientSecret are the console's OIDC client. The client
+	// id must be among the roles' accepted audiences. Public clients
+	// leave the secret empty.
+	ClientID     string `json:"clientId"`
+	ClientSecret string `json:"clientSecret,omitempty"`
+	// RedirectURL is the console's callback, such as
+	// https://gio.example.com:9001/api/oidc/callback; register it with
+	// the provider.
+	RedirectURL string `json:"redirectUrl"`
+	// Scopes default to openid, email and profile.
+	Scopes []string `json:"scopes,omitempty"`
+	// Roles are tried in order; the first whose trust the token
+	// satisfies is used.
+	Roles []string `json:"roles"`
+	// AdminRoles are roles whose console sessions may manage access keys.
+	AdminRoles []string `json:"adminRoles,omitempty"`
+	// Name is shown on the sign-in button, such as "Google".
+	Name string `json:"name,omitempty"`
 }
 
 // Role is an identity that callers can take on for a while.
@@ -132,6 +163,39 @@ func (c *Config) Check() error {
 		}
 		if r.MaxSessionSeconds != 0 && (r.MaxSessionSeconds < minDuration || r.MaxSessionSeconds > maxDuration) {
 			return fmt.Errorf("role %q maxSessionSeconds must be between %d and %d", r.Name, minDuration, maxDuration)
+		}
+	}
+	if cl := c.Console; cl != nil {
+		if !issuers[cl.Issuer] {
+			return fmt.Errorf("console issuer %q is not a configured provider", cl.Issuer)
+		}
+		if cl.ClientID == "" {
+			return errors.New("console needs a clientId")
+		}
+		u, err := url.Parse(cl.RedirectURL)
+		if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+			return errors.New("console redirectUrl must be the console's http(s) callback URL")
+		}
+		if len(cl.Roles) == 0 {
+			return errors.New("console needs at least one role")
+		}
+		for _, name := range append(append([]string{}, cl.Roles...), cl.AdminRoles...) {
+			r := c.role(name)
+			if r == nil {
+				return fmt.Errorf("console role %q is not defined", name)
+			}
+			if r.WebIdentity == nil || r.WebIdentity.Issuer != cl.Issuer || !slices.Contains(r.WebIdentity.Audiences, cl.ClientID) {
+				return fmt.Errorf("console role %q must trust issuer %q with audience %q", name, cl.Issuer, cl.ClientID)
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Config) role(name string) *Role {
+	for _, r := range c.Roles {
+		if r.Name == name {
+			return r
 		}
 	}
 	return nil
@@ -493,44 +557,9 @@ func (h *Handler) assumeRoleWithWebIdentity(ctx context.Context, p url.Values) (
 	if !ok || role == nil || role.WebIdentity == nil {
 		return nil, errAccessDenied("Not authorized to perform sts:AssumeRoleWithWebIdentity")
 	}
-	trust := role.WebIdentity
-	prov := h.provider(trust.Issuer)
-	if prov == nil {
-		return nil, errAccessDenied("Not authorized to perform sts:AssumeRoleWithWebIdentity")
-	}
-	claims, err := prov.Verify(ctx, token, h.now())
+	claims, audience, prov, err := h.trustWeb(ctx, role, token)
 	if err != nil {
-		code := "InvalidIdentityToken"
-		if strings.Contains(err.Error(), "expired") {
-			code = "ExpiredTokenException"
-		} else if strings.Contains(err.Error(), "cannot fetch") {
-			code = "IDPCommunicationError"
-		}
-		return nil, stsErr(http.StatusBadRequest, code, err.Error())
-	}
-	audience := ""
-	for _, a := range claims.Values("aud") {
-		for _, want := range trust.Audiences {
-			if a == want {
-				audience = a
-			}
-		}
-	}
-	if audience == "" {
-		return nil, stsErr(http.StatusBadRequest, "InvalidIdentityToken", "Incorrect token audience")
-	}
-	for claim, allowed := range trust.Claims {
-		match := false
-		for _, have := range claims.Values(claim) {
-			for _, want := range allowed {
-				if policy.Match(want, have) {
-					match = true
-				}
-			}
-		}
-		if !match {
-			return nil, errAccessDenied("Not authorized to perform sts:AssumeRoleWithWebIdentity: claim " + claim + " does not match the role's trust")
-		}
+		return nil, err
 	}
 	if dur, err = capDuration(role, dur); err != nil {
 		return nil, err
@@ -551,6 +580,110 @@ func (h *Handler) assumeRoleWithWebIdentity(ctx context.Context, p url.Values) (
 	return &webIdentityResponse{Credentials: creds, SubjectFromWebIdentityToken: sess.Subject,
 		AssumedRoleUser: assumedRoleUserXML{Arn: sess.AssumedRole, AssumedRoleID: creds.AccessKeyID + ":" + session},
 		Provider:        prov.Issuer, Audience: audience}, nil
+}
+
+// trustWeb verifies an ID token and checks it against role's web
+// identity trust.
+func (h *Handler) trustWeb(ctx context.Context, role *Role, token string) (Claims, string, *Provider, error) {
+	trust := role.WebIdentity
+	prov := h.provider(trust.Issuer)
+	if prov == nil {
+		return nil, "", nil, errAccessDenied("Not authorized to perform sts:AssumeRoleWithWebIdentity")
+	}
+	claims, err := prov.Verify(ctx, token, h.now())
+	if err != nil {
+		code := "InvalidIdentityToken"
+		if strings.Contains(err.Error(), "expired") {
+			code = "ExpiredTokenException"
+		} else if strings.Contains(err.Error(), "cannot fetch") {
+			code = "IDPCommunicationError"
+		}
+		return nil, "", nil, stsErr(http.StatusBadRequest, code, err.Error())
+	}
+	audience := ""
+	for _, a := range claims.Values("aud") {
+		for _, want := range trust.Audiences {
+			if a == want {
+				audience = a
+			}
+		}
+	}
+	if audience == "" {
+		return nil, "", nil, stsErr(http.StatusBadRequest, "InvalidIdentityToken", "Incorrect token audience")
+	}
+	if err := matchClaims(trust, claims); err != nil {
+		return nil, "", nil, err
+	}
+	return claims, audience, prov, nil
+}
+
+func matchClaims(trust *WebTrust, claims Claims) error {
+	for claim, allowed := range trust.Claims {
+		match := false
+		for _, have := range claims.Values(claim) {
+			for _, want := range allowed {
+				if policy.Match(want, have) {
+					match = true
+				}
+			}
+		}
+		if !match {
+			return errAccessDenied("Not authorized to perform sts:AssumeRoleWithWebIdentity: claim " + claim + " does not match the role's trust")
+		}
+	}
+	return nil
+}
+
+// ConsoleProvider returns the provider console sign-in uses, or nil.
+func (h *Handler) ConsoleProvider() (*ConsoleLogin, *Provider) {
+	if h.Config == nil || h.Config.Console == nil {
+		return nil, nil
+	}
+	return h.Config.Console, h.provider(h.Config.Console.Issuer)
+}
+
+// ConsoleRole picks the first console role whose trust verified claims
+// satisfy. The token's signature, issuer, lifetime and audience must
+// already be checked.
+func (h *Handler) ConsoleRole(claims Claims) (*Role, bool, error) {
+	cl, _ := h.ConsoleProvider()
+	if cl == nil {
+		return nil, false, errors.New("console sign-in with OIDC is not configured")
+	}
+	try := func(names []string) *Role {
+		for _, name := range names {
+			if r := h.Config.role(name); r != nil && r.WebIdentity != nil && matchClaims(r.WebIdentity, claims) == nil {
+				return r
+			}
+		}
+		return nil
+	}
+	if r := try(cl.AdminRoles); r != nil {
+		return r, true, nil
+	}
+	if r := try(cl.Roles); r != nil {
+		return r, false, nil
+	}
+	return nil, false, errors.New("your account is not allowed to use this console")
+}
+
+// ConsoleSession rebuilds the credentials of a console session as role,
+// for subject, until expires. It fails once the role is gone.
+func (h *Handler) ConsoleSession(roleName, subject, label string, expires time.Time) (auth.Credentials, bool) {
+	cl, _ := h.ConsoleProvider()
+	if cl == nil || (!slices.Contains(cl.Roles, roleName) && !slices.Contains(cl.AdminRoles, roleName)) {
+		return auth.Credentials{}, false
+	}
+	r := h.Config.role(roleName)
+	if r == nil {
+		return auth.Credentials{}, false
+	}
+	sess := &auth.Session{Expires: expires, Role: r.ARN(), Subject: subject,
+		AssumedRole: "arn:gio:sts::" + r.Owner + ":assumed-role/" + r.Name + "/" + label}
+	if len(r.Policy) > 0 {
+		sess.Policies = []string{string(r.Policy)}
+	}
+	return auth.Credentials{AccessKey: "oidc:" + label, Owner: r.Owner, Admin: slices.Contains(cl.AdminRoles, roleName), Session: sess}, true
 }
 
 func (h *Handler) getCallerIdentity(r *http.Request) (any, error) {

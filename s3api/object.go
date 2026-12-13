@@ -223,6 +223,21 @@ func (s *Server) putObject(w http.ResponseWriter, req *request) error {
 	if err != nil {
 		return err
 	}
+	acl, err := newObjectACL(req, b)
+	if err != nil {
+		return err
+	}
+	class, err := storageClass(req.Header)
+	if err != nil {
+		return err
+	}
+	redirect, err := websiteRedirect(req.Header)
+	if err != nil {
+		return err
+	}
+	if redirect != "" {
+		headers[hdrWebsiteRedirect] = redirect
+	}
 	body, err := bodyReader(req, length)
 	if err != nil {
 		return err
@@ -235,7 +250,7 @@ func (s *Server) putObject(w http.ResponseWriter, req *request) error {
 		Bucket: req.bucket, Key: req.key, Size: blob.size, ETag: engine.MD5Hex(blob.md5),
 		Modified: s.now(), Owner: b.Owner,
 		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
-		Segments: []meta.Segment{blob.segment()}, Lock: lock,
+		Segments: []meta.Segment{blob.segment()}, Lock: lock, ACL: acl, StorageClass: class,
 	}
 	s.markReplication(req, b, obj)
 	replaced, err := s.Meta.PutObject(obj, cond)
@@ -243,7 +258,7 @@ func (s *Server) putObject(w http.ResponseWriter, req *request) error {
 		s.freeBlobs(blob.id)
 		return err
 	}
-	s.freeBlobs(replaced.Blobs()...)
+	s.release(replaced)
 	checksumHeaders(w, req)
 	s.writeHeaders(w, b, obj)
 	w.Header().Set("ETag", quoteETag(obj.ETag))
@@ -274,7 +289,7 @@ func (s *Server) objectReader(ctx context.Context, o meta.Object, start, end int
 	pr, pw := io.Pipe()
 	go func() {
 		var off int64
-		for _, seg := range o.Segments {
+		for i, seg := range o.Segments {
 			segStart, segEnd := off, off+seg.Size-1
 			off += seg.Size
 			if segEnd < start || segStart > end {
@@ -285,11 +300,10 @@ func (s *Server) objectReader(ctx context.Context, o meta.Object, start, end int
 			var rc io.ReadCloser
 			var err error
 			if dataKey != nil {
-				blob := seg.Blob
-				fetch := func(off, n int64) (io.ReadCloser, error) { return s.Engine.Get(ctx, blob, off, n) }
+				fetch := func(off, n int64) (io.ReadCloser, error) { return s.storedSegment(ctx, &o, i, off, n) }
 				rc, err = sse.NewDecryptReader(fetch, dataKey, seg.Nonce, seg.Size, from, to)
 			} else {
-				rc, err = s.Engine.Get(ctx, seg.Blob, from, to-from+1)
+				rc, err = s.storedSegment(ctx, &o, i, from, to-from+1)
 			}
 			if err != nil {
 				pw.CloseWithError(err)
@@ -407,6 +421,9 @@ func setObjectHeaders(w http.ResponseWriter, o meta.Object) {
 	if o.PartCount > 0 {
 		h.Set("X-Amz-Mp-Parts-Count", strconv.Itoa(o.PartCount))
 	}
+	if o.StorageClass != "" {
+		h.Set("X-Amz-Storage-Class", o.StorageClass)
+	}
 }
 
 // loadObject reads the version of an object a request names. A request
@@ -432,7 +449,21 @@ func (s *Server) loadObject(w http.ResponseWriter, req *request, bucket, key, ve
 
 func (s *Server) getObject(w http.ResponseWriter, req *request, head bool) error {
 	vid := req.query.Get("versionId")
+	if req.Header.Get(hdrSSE) != "" {
+		// S3 refuses encryption headers on reads: the stored object says
+		// how it is encrypted.
+		return s3err.InvalidArgument.WithMessage("x-amz-server-side-encryption header is not supported for this operation.")
+	}
 	b, err := s.bucketFor(req, req.bucket, req.key, versionedAction(req, actGetObject, actGetObjectVersion))
+	if errors.Is(err, s3err.AccessDenied) && vid == "" && s.Meta != nil {
+		// As in S3, a caller who may list the bucket learns that a key
+		// does not exist instead of being denied.
+		cb, _ := s.cacheFor(req.bucket)
+		if _, gerr := s.Meta.GetObject(req.bucket, req.key, ""); errors.Is(gerr, meta.ErrObjectNotFound) &&
+			cb == nil && s.allowed(req, b, "", actListBucket) == nil {
+			return s3err.NoSuchKey
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -441,6 +472,8 @@ func (s *Server) getObject(w http.ResponseWriter, req *request, head bool) error
 		if err = s.cacheFill(req.Context(), req, b); err == nil {
 			o, err = s.loadObject(w, req, req.bucket, req.key, vid)
 		}
+	} else if err == nil && o.Upstream != nil && s.revalidate(req.Context(), req, b, &o) {
+		o, err = s.loadObject(w, req, req.bucket, req.key, vid)
 	}
 	if err != nil {
 		return err
@@ -545,9 +578,7 @@ func (s *Server) deleteVersion(bucket, key, versionID string, cond meta.Precondi
 	if err != nil {
 		return res, err
 	}
-	if res.Removed != nil && !res.Removed.DeleteMarker {
-		s.freeBlobs(res.Removed.Blobs()...)
-	}
+	s.release(res.Removed)
 	return res, nil
 }
 
@@ -724,7 +755,9 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 	tagDirective := strings.ToUpper(req.Header.Get("X-Amz-Tagging-Directive"))
 	changesEncryption := req.Header.Get(hdrSSE) != "" || req.Header.Get(hdrSSECAlgo) != "" ||
 		(src.SSE != nil && src.SSE.Algorithm == sseC)
-	if src.Bucket == req.bucket && src.Key == req.key && metaDirective != "REPLACE" && tagDirective != "REPLACE" && !changesEncryption {
+	changesClass := req.Header.Get("X-Amz-Storage-Class") != "" && req.Header.Get("X-Amz-Storage-Class") != src.StorageClass
+	if src.Bucket == req.bucket && src.Key == req.key && metaDirective != "REPLACE" && tagDirective != "REPLACE" &&
+		!changesEncryption && !changesClass && req.Header.Get(hdrWebsiteRedirect) == "" {
 		return s3err.InvalidRequest.WithMessage("This copy request is illegal because it is trying to copy an object to itself without changing the object's metadata, storage class, website redirect location or encryption attributes.")
 	}
 	headers, userMeta, tags := src.Headers, src.UserMeta, src.Tags
@@ -758,6 +791,23 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 	if err != nil {
 		return err
 	}
+	acl, err := newObjectACL(req, b)
+	if err != nil {
+		return err
+	}
+	class, err := storageClass(req.Header)
+	if err != nil {
+		return err
+	}
+	if metaDirective == "REPLACE" {
+		redirect, err := websiteRedirect(req.Header)
+		if err != nil {
+			return err
+		}
+		if redirect != "" {
+			headers[hdrWebsiteRedirect] = redirect
+		}
+	}
 
 	var rc io.ReadCloser = io.NopCloser(strings.NewReader(""))
 	if src.Size > 0 {
@@ -773,7 +823,7 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 		Modified: s.now(), Owner: b.Owner,
 		Headers: headers, UserMeta: userMeta, Tags: tags, SSE: enc,
 		Segments: []meta.Segment{blob.segment()},
-		Event:    meta.EventCopy, Lock: lock,
+		Event:    meta.EventCopy, Lock: lock, ACL: acl, StorageClass: class,
 	}
 	s.markReplication(req, b, obj)
 	replaced, err := s.Meta.PutObject(obj, cond)
@@ -781,7 +831,7 @@ func (s *Server) copyObject(w http.ResponseWriter, req *request) error {
 		s.freeBlobs(blob.id)
 		return err
 	}
-	s.freeBlobs(replaced.Blobs()...)
+	s.release(replaced)
 	s.writeHeaders(w, b, obj)
 	return writeXML(w, http.StatusOK, struct {
 		XMLName      xml.Name `xml:"CopyObjectResult"`

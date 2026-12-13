@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -69,6 +70,9 @@ type Node struct {
 
 	// Engine stores object bytes across the cluster.
 	Engine *erasure.Engine
+	// OnLayoutChange, when set, is called on the leader after SetLayout
+	// changes the layout.
+	OnLayoutChange func()
 
 	mu         sync.RWMutex
 	membersRaw []byte
@@ -348,6 +352,51 @@ func (n *Node) Members() Members {
 	return m
 }
 
+// ErasureLayout implements erasure.LayoutSource: the replicated layout,
+// or the cluster file's until SetLayout changes it.
+func (n *Node) ErasureLayout() (data, parity int) {
+	if m := n.Members(); m.Data > 0 {
+		return m.Data, m.Parity
+	}
+	return n.cfg.Data, n.cfg.Parity
+}
+
+// LayoutEpoch counts SetLayout changes; 0 means the cluster file's
+// layout was never changed.
+func (n *Node) LayoutEpoch() int { return n.Members().LayoutEpoch }
+
+// SetLayout changes the data and parity counts on a live cluster. New
+// blobs use them at once; existing blobs keep their layout until the
+// gateway rewrites them (see OnLayoutChange). It must run on the leader.
+func (n *Node) SetLayout(data, parity int) error {
+	if err := CheckLayout(data, parity); err != nil {
+		return err
+	}
+	if !n.IsLeader() {
+		return meta.ErrNotLeader
+	}
+	changed := false
+	err := n.updateMembers(func(m *Members) error {
+		d, p := m.Data, m.Parity
+		if d == 0 {
+			d, p = n.cfg.Data, n.cfg.Parity
+		}
+		if d != data || p != parity {
+			m.Data, m.Parity = data, parity
+			m.LayoutEpoch++
+			changed = true
+		}
+		return nil
+	})
+	if err == nil && changed {
+		n.log.Info("erasure layout changed", "data", data, "parity", parity)
+		if n.OnLayoutChange != nil {
+			n.OnLayoutChange()
+		}
+	}
+	return err
+}
+
 // Active implements erasure.Placement.
 func (n *Node) Active() []string { return n.Members().ids(StateActive) }
 
@@ -508,7 +557,14 @@ type Status struct {
 	LastHeal HealReport `json:"lastHeal"`
 	Data     int        `json:"data"`
 	Parity   int        `json:"parity"`
+	// RelayoutDone is the last layout epoch whose blobs the gateway has
+	// finished rewriting; it equals members.layoutEpoch when no blob has
+	// an old layout.
+	RelayoutDone int `json:"relayoutDone"`
 }
+
+// relayoutDoneKey is where the gateway records finished relayout passes.
+const relayoutDoneKey = "relayout.done"
 
 // Status returns the node's view of the cluster.
 func (n *Node) Status() Status {
@@ -516,11 +572,16 @@ func (n *Node) Status() Status {
 	n.reportMu.Lock()
 	rep := n.report
 	n.reportMu.Unlock()
-	return Status{
+	st := Status{
 		ID: n.self, State: n.raft.State().String(), Leader: string(leader),
 		Term: n.raft.Stats()["term"], Applied: n.raft.AppliedIndex(),
-		Members: n.Members(), LastHeal: rep, Data: n.cfg.Data, Parity: n.cfg.Parity,
+		Members: n.Members(), LastHeal: rep,
 	}
+	st.Data, st.Parity = n.ErasureLayout()
+	if raw, err := n.store.GetConfig(relayoutDoneKey); err == nil && raw != nil {
+		st.RelayoutDone, _ = strconv.Atoi(string(raw))
+	}
+	return st
 }
 
 // WaitLeader blocks until the cluster has a leader or ctx ends.

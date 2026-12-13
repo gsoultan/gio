@@ -124,6 +124,21 @@ func (n *Node) apiHandler() http.Handler {
 		}
 		writeJSON(w, n.Members())
 	}))
+	mux.HandleFunc("POST /_gio/v1/layout", n.leaderOnly(func(w http.ResponseWriter, r *http.Request) {
+		var in struct {
+			Data   int `json:"data"`
+			Parity int `json:"parity"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&in); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := n.SetLayout(in.Data, in.Parity); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, n.Members())
+	}))
 	mux.HandleFunc("POST /_gio/v1/heal", n.leaderOnly(func(w http.ResponseWriter, r *http.Request) {
 		n.TriggerHeal()
 		w.WriteHeader(http.StatusAccepted)

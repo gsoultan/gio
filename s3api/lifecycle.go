@@ -24,6 +24,8 @@ func lifecycleError(err error) error {
 		return s3err.MalformedXML.WithMessage(le.Msg)
 	case "NotImplemented":
 		return s3err.NotImplemented.WithMessage(le.Msg)
+	case "InvalidStorageClass":
+		return s3err.InvalidStorageClass.WithMessage(le.Msg)
 	}
 	return s3err.InvalidArgument.WithMessage(le.Msg)
 }
@@ -43,6 +45,9 @@ func (s *Server) putBucketLifecycle(w http.ResponseWriter, req *request) error {
 	cfg, err := lifecycle.Parse(raw)
 	if err != nil {
 		return lifecycleError(err)
+	}
+	if err := s.checkLifecycleClasses(cfg); err != nil {
+		return err
 	}
 	cfg.Xmlns = xmlns
 	cfg.AssignIDs()
@@ -129,6 +134,7 @@ type LifecycleStats struct {
 	NoncurrentGone  int // noncurrent versions removed
 	MarkersRemoved  int // expired delete markers removed
 	UploadsAborted  int // incomplete multipart uploads aborted
+	Transitioned    int // versions moved to another storage class
 	BucketsScanned  int
 	VersionsScanned int
 }
@@ -176,7 +182,7 @@ func (s *Server) lifecycleBucket(ctx context.Context, b meta.Bucket, cfg *lifecy
 	var group []meta.Object
 	flush := func() error {
 		if len(group) > 0 {
-			if err := s.lifecycleKey(b, rules, group, now, day, st); err != nil {
+			if err := s.lifecycleKey(ctx, b, rules, group, now, day, st); err != nil {
 				return err
 			}
 		}
@@ -242,7 +248,7 @@ func (s *Server) lifecycleBucket(ctx context.Context, b meta.Bucket, cfg *lifecy
 }
 
 // lifecycleKey applies the rules to all versions of one key, newest first.
-func (s *Server) lifecycleKey(b meta.Bucket, rules []*lifecycle.Rule, versions []meta.Object, now time.Time, day time.Duration, st *LifecycleStats) error {
+func (s *Server) lifecycleKey(ctx context.Context, b meta.Bucket, rules []*lifecycle.Rule, versions []meta.Object, now time.Time, day time.Duration, st *LifecycleStats) error {
 	key := versions[0].Key
 	remaining := len(versions)
 
@@ -266,6 +272,15 @@ func (s *Server) lifecycleKey(b meta.Bucket, rules []*lifecycle.Rule, versions [
 				return nil
 			}
 		}
+		for _, r := range rules {
+			if !r.Matches(key, cur.Tags, cur.Size) {
+				continue
+			}
+			if class, ok := r.TransitionDue(cur.Modified, now, day); ok && class != classOf(&cur) {
+				s.lifecycleTransition(ctx, b, cur, class, st)
+				break
+			}
+		}
 	}
 
 	// Noncurrent versions. A version became noncurrent when the next newer
@@ -274,6 +289,7 @@ func (s *Server) lifecycleKey(b meta.Bucket, rules []*lifecycle.Rule, versions [
 	for i := 1; i < len(versions); i++ {
 		v := versions[i]
 		since := versions[i-1].Modified
+		gone := false
 		for _, r := range rules {
 			n := r.NoncurrentVersionExpiration
 			if n == nil || !r.Matches(key, v.Tags, v.Size) {
@@ -293,7 +309,19 @@ func (s *Server) lifecycleKey(b meta.Bucket, rules []*lifecycle.Rule, versions [
 			}
 			st.NoncurrentGone++
 			remaining--
+			gone = true
 			break
+		}
+		if !gone && !v.DeleteMarker {
+			for _, r := range rules {
+				if !r.Matches(key, v.Tags, v.Size) {
+					continue
+				}
+				if class, ok := r.NoncurrentTransitionDue(since, now, noncurrentIdx, day); ok && class != classOf(&v) {
+					s.lifecycleTransition(ctx, b, v, class, st)
+					break
+				}
+			}
 		}
 		noncurrentIdx++
 	}
@@ -317,6 +345,18 @@ func (s *Server) lifecycleKey(b meta.Bucket, rules []*lifecycle.Rule, versions [
 		}
 	}
 	return nil
+}
+
+// lifecycleTransition moves a version to class, logging failures for a
+// later pass to retry.
+func (s *Server) lifecycleTransition(ctx context.Context, b meta.Bucket, v meta.Object, class string, st *LifecycleStats) {
+	if err := s.transition(ctx, b, v, class); err != nil {
+		if !errors.Is(err, errTransitionRace) && ctx.Err() == nil {
+			s.log().Warn("lifecycle transition failed", "bucket", b.Name, "key", v.Key, "version", v.VersionID, "class", class, "err", err)
+		}
+		return
+	}
+	st.Transitioned++
 }
 
 // lifecycleDelete is how lifecycle rules delete: they never remove a
@@ -343,12 +383,12 @@ func (s *Server) StartLifecycle(ctx context.Context, interval time.Duration) {
 				continue
 			}
 			st, err := s.RunLifecycle(ctx)
-			s.lifecycleActions.Add(int64(st.Expired + st.NoncurrentGone + st.MarkersRemoved + st.UploadsAborted))
+			s.lifecycleActions.Add(int64(st.Expired + st.NoncurrentGone + st.MarkersRemoved + st.UploadsAborted + st.Transitioned))
 			if err != nil && ctx.Err() == nil {
 				s.log().Warn("lifecycle run failed", "err", err)
-			} else if st.Expired+st.NoncurrentGone+st.MarkersRemoved+st.UploadsAborted > 0 {
+			} else if st.Expired+st.NoncurrentGone+st.MarkersRemoved+st.UploadsAborted+st.Transitioned > 0 {
 				s.log().Info("lifecycle run", "expired", st.Expired, "noncurrent_removed", st.NoncurrentGone,
-					"markers_removed", st.MarkersRemoved, "uploads_aborted", st.UploadsAborted)
+					"markers_removed", st.MarkersRemoved, "uploads_aborted", st.UploadsAborted, "transitioned", st.Transitioned)
 			}
 			select {
 			case <-ctx.Done():

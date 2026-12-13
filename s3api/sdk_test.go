@@ -28,6 +28,7 @@ import (
 
 	"github.com/gsoultan/gio/auth"
 	"github.com/gsoultan/gio/engine"
+	"github.com/gsoultan/gio/kms"
 	"github.com/gsoultan/gio/meta"
 	"github.com/gsoultan/gio/s3api"
 )
@@ -70,6 +71,8 @@ func newEnvWith(t *testing.T, useTLS bool) *env {
 		}},
 		MasterKey: bytes.Repeat([]byte{7}, 32),
 	}
+	h.KMSKeys = &kms.Manager{Meta: store, MasterKey: h.MasterKey}
+	h.KMS = &kms.Handler{Keys: h.KMSKeys, Verifier: &auth.Verifier{Creds: h.Verifier.Creds, Service: "kms"}}
 	var srv *httptest.Server
 	if useTLS {
 		srv = httptest.NewTLSServer(h)
@@ -725,9 +728,9 @@ func TestUnsupportedFeatures(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
 	e.mkBucket("nimpl")
-	_, err := e.client.GetBucketCors(ctx, &s3.GetBucketCorsInput{Bucket: aws.String("nimpl")})
+	_, err := e.client.GetBucketAccelerateConfiguration(ctx, &s3.GetBucketAccelerateConfigurationInput{Bucket: aws.String("nimpl")})
 	if errCode(err) != "NotImplemented" {
-		t.Fatalf("cors: %v", err)
+		t.Fatalf("accelerate: %v", err)
 	}
 	v, err := e.client.GetBucketVersioning(ctx, &s3.GetBucketVersioningInput{Bucket: aws.String("nimpl")})
 	if err != nil || v.Status != "" {

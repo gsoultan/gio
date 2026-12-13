@@ -1,9 +1,9 @@
 // Package lifecycle parses S3 bucket lifecycle configurations and decides
 // which rules apply to an object and when.
 //
-// gio has a single storage class, so transition actions are rejected.
-// Expiration, NoncurrentVersionExpiration, expired delete marker cleanup
-// and AbortIncompleteMultipartUpload are supported.
+// Expiration, NoncurrentVersionExpiration, Transition,
+// NoncurrentVersionTransition, expired delete marker cleanup and
+// AbortIncompleteMultipartUpload are supported.
 package lifecycle
 
 import (
@@ -41,15 +41,60 @@ type Rule struct {
 	Prefix *string `xml:"Prefix"` // legacy form, instead of Filter
 	Filter *Filter `xml:"Filter"`
 
-	Expiration                     *Expiration           `xml:"Expiration"`
-	NoncurrentVersionExpiration    *NoncurrentExpiration `xml:"NoncurrentVersionExpiration"`
-	AbortIncompleteMultipartUpload *AbortIncomplete      `xml:"AbortIncompleteMultipartUpload"`
-	Transitions                    []xmlAny              `xml:"Transition"`
-	NoncurrentVersionTransitions   []xmlAny              `xml:"NoncurrentVersionTransition"`
+	Expiration                     *Expiration            `xml:"Expiration"`
+	NoncurrentVersionExpiration    *NoncurrentExpiration  `xml:"NoncurrentVersionExpiration"`
+	AbortIncompleteMultipartUpload *AbortIncomplete       `xml:"AbortIncompleteMultipartUpload"`
+	Transitions                    []Transition           `xml:"Transition"`
+	NoncurrentVersionTransitions   []NoncurrentTransition `xml:"NoncurrentVersionTransition"`
 }
 
-type xmlAny struct {
-	Inner []byte `xml:",innerxml"`
+// Transition changes the storage class of current versions.
+type Transition struct {
+	Days         *int   `xml:"Days"`
+	Date         string `xml:"Date,omitempty"`
+	StorageClass string `xml:"StorageClass"`
+}
+
+// NoncurrentTransition changes the storage class of noncurrent versions.
+type NoncurrentTransition struct {
+	NoncurrentDays          int    `xml:"NoncurrentDays"`
+	NewerNoncurrentVersions int    `xml:"NewerNoncurrentVersions,omitempty"`
+	StorageClass            string `xml:"StorageClass"`
+}
+
+// transitionClasses are the storage classes a rule can move objects to.
+var transitionClasses = map[string]bool{
+	"STANDARD_IA": true, "ONEZONE_IA": true, "INTELLIGENT_TIERING": true, "GLACIER": true,
+	"DEEP_ARCHIVE": true, "GLACIER_IR": true, "REDUCED_REDUNDANCY": true,
+}
+
+// IsS3Class reports whether c is an S3 storage class a rule can
+// transition to.
+func IsS3Class(c string) bool { return transitionClasses[c] }
+
+// validClass accepts the S3 classes and other upper-case names, which
+// gio uses for remote tiers; the server checks those exist.
+func validClass(c string) bool {
+	if c == "" || c == "STANDARD" || len(c) > 64 {
+		return false
+	}
+	for _, r := range c {
+		if !('A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func parseDate(d string) (time.Time, error) {
+	t, err := time.Parse(time.RFC3339, d)
+	if err != nil {
+		t, err = time.Parse("2006-01-02T15:04:05.000Z", d)
+	}
+	if err != nil || !t.Equal(t.Truncate(24*time.Hour)) {
+		return t, bad("'Date' must be at midnight GMT")
+	}
+	return t, nil
 }
 
 // Filter selects the objects a rule applies to.
@@ -105,9 +150,6 @@ func bad(format string, args ...any) error {
 	return &Error{Code: "InvalidArgument", Msg: fmt.Sprintf(format, args...)}
 }
 
-// ErrTransition reports a configuration that uses transitions.
-var ErrTransition = &Error{Code: "NotImplemented", Msg: "gio has a single storage class, so lifecycle transitions are not supported."}
-
 // Parse parses and validates a lifecycle configuration.
 func Parse(data []byte) (*Configuration, error) {
 	var c Configuration
@@ -132,8 +174,42 @@ func Parse(data []byte) (*Configuration, error) {
 		if r.Status != "Enabled" && r.Status != "Disabled" {
 			return nil, &Error{Code: "MalformedXML", Msg: "Rule Status must be Enabled or Disabled."}
 		}
-		if len(r.Transitions) > 0 || len(r.NoncurrentVersionTransitions) > 0 {
-			return nil, ErrTransition
+		seen := map[string]bool{}
+		for _, t := range r.Transitions {
+			if !validClass(t.StorageClass) {
+				return nil, &Error{Code: "InvalidStorageClass", Msg: "The storage class you specified is not valid"}
+			}
+			if seen[t.StorageClass] {
+				return nil, bad("Found duplicate transition storage class: %s", t.StorageClass)
+			}
+			seen[t.StorageClass] = true
+			if (t.Days == nil) == (t.Date == "") {
+				return nil, &Error{Code: "MalformedXML", Msg: "Transition needs exactly one of Days or Date."}
+			}
+			if t.Days != nil && *t.Days < 0 {
+				return nil, bad("'Days' in Transition action must be nonnegative")
+			}
+			if t.Date != "" {
+				if _, err := parseDate(t.Date); err != nil {
+					return nil, err
+				}
+			}
+		}
+		seen = map[string]bool{}
+		for _, t := range r.NoncurrentVersionTransitions {
+			if !validClass(t.StorageClass) {
+				return nil, &Error{Code: "InvalidStorageClass", Msg: "The storage class you specified is not valid"}
+			}
+			if seen[t.StorageClass] {
+				return nil, bad("Found duplicate transition storage class: %s", t.StorageClass)
+			}
+			seen[t.StorageClass] = true
+			if t.NoncurrentDays < 0 {
+				return nil, bad("'NoncurrentDays' in NoncurrentVersionTransition action must be nonnegative")
+			}
+			if t.NewerNoncurrentVersions < 0 || t.NewerNoncurrentVersions > 100 {
+				return nil, bad("'NewerNoncurrentVersions' must be between 1 and 100")
+			}
 		}
 		if r.Prefix != nil && r.Filter != nil {
 			return nil, &Error{Code: "MalformedXML", Msg: "A rule cannot have both Prefix and Filter."}
@@ -141,7 +217,8 @@ func Parse(data []byte) (*Configuration, error) {
 		if err := r.Filter.validate(); err != nil {
 			return nil, err
 		}
-		if r.Expiration == nil && r.NoncurrentVersionExpiration == nil && r.AbortIncompleteMultipartUpload == nil {
+		if r.Expiration == nil && r.NoncurrentVersionExpiration == nil && r.AbortIncompleteMultipartUpload == nil &&
+			len(r.Transitions) == 0 && len(r.NoncurrentVersionTransitions) == 0 {
 			return nil, bad("At least one action needs to be specified in a rule")
 		}
 		if e := r.Expiration; e != nil {
@@ -308,4 +385,46 @@ func (r *Rule) ExpiresAt(modified time.Time, day time.Duration) (time.Time, bool
 		return t, err == nil
 	}
 	return time.Time{}, false
+}
+
+// TransitionDue returns the storage class the rule's transitions put a
+// current version written at modified in by now, and false if none is
+// due yet. When several are due, the latest one wins.
+func (r *Rule) TransitionDue(modified, now time.Time, day time.Duration) (string, bool) {
+	var best time.Time
+	class := ""
+	for _, t := range r.Transitions {
+		var at time.Time
+		switch {
+		case t.Days != nil:
+			at = After(modified, *t.Days, day)
+		default:
+			d, err := parseDate(t.Date)
+			if err != nil {
+				continue
+			}
+			at = d
+		}
+		if !now.Before(at) && (class == "" || at.After(best)) {
+			best, class = at, t.StorageClass
+		}
+	}
+	return class, class != ""
+}
+
+// NoncurrentTransitionDue is TransitionDue for a version that became
+// noncurrent at since and has newer noncurrent versions newer of them.
+func (r *Rule) NoncurrentTransitionDue(since, now time.Time, newer int, day time.Duration) (string, bool) {
+	var best time.Time
+	class := ""
+	for _, t := range r.NoncurrentVersionTransitions {
+		if newer < t.NewerNoncurrentVersions {
+			continue
+		}
+		at := After(since, t.NoncurrentDays, day)
+		if !now.Before(at) && (class == "" || at.After(best)) {
+			best, class = at, t.StorageClass
+		}
+	}
+	return class, class != ""
 }

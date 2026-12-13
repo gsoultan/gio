@@ -71,5 +71,13 @@ func (a *Admin) Remove(id string) (Members, error) {
 	return m, a.call(http.MethodDelete, "/_gio/v1/members/"+id, nil, &m)
 }
 
+// SetLayout changes the cluster's data and parity shard counts. New
+// objects use them at once; the leader rewrites existing ones in the
+// background.
+func (a *Admin) SetLayout(data, parity int) (Members, error) {
+	var m Members
+	return m, a.call(http.MethodPost, "/_gio/v1/layout", map[string]int{"data": data, "parity": parity}, &m)
+}
+
 // Heal starts a healer pass on the leader.
 func (a *Admin) Heal() error { return a.call(http.MethodPost, "/_gio/v1/heal", nil, nil) }
