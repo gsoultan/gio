@@ -459,6 +459,8 @@ func (s *Server) getObject(w http.ResponseWriter, req *request, head bool) error
 		if err = s.cacheFill(req.Context(), req, b); err == nil {
 			o, err = s.loadObject(w, req, req.bucket, req.key, vid)
 		}
+	} else if err == nil && o.Upstream != nil && s.revalidate(req.Context(), req, b, &o) {
+		o, err = s.loadObject(w, req, req.bucket, req.key, vid)
 	}
 	if err != nil {
 		return err
