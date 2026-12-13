@@ -28,6 +28,7 @@ import (
 
 	"github.com/gsoultan/gio/auth"
 	"github.com/gsoultan/gio/engine"
+	"github.com/gsoultan/gio/kms"
 	"github.com/gsoultan/gio/meta"
 	"github.com/gsoultan/gio/s3api"
 )
@@ -70,6 +71,8 @@ func newEnvWith(t *testing.T, useTLS bool) *env {
 		}},
 		MasterKey: bytes.Repeat([]byte{7}, 32),
 	}
+	h.KMSKeys = &kms.Manager{Meta: store, MasterKey: h.MasterKey}
+	h.KMS = &kms.Handler{Keys: h.KMSKeys, Verifier: &auth.Verifier{Creds: h.Verifier.Creds, Service: "kms"}}
 	var srv *httptest.Server
 	if useTLS {
 		srv = httptest.NewTLSServer(h)

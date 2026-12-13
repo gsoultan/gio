@@ -41,6 +41,7 @@ import (
 	"github.com/gsoultan/gio/cluster"
 	"github.com/gsoultan/gio/console"
 	"github.com/gsoultan/gio/engine"
+	"github.com/gsoultan/gio/kms"
 	"github.com/gsoultan/gio/meta"
 	"github.com/gsoultan/gio/metrics"
 	"github.com/gsoultan/gio/s3api"
@@ -73,6 +74,8 @@ func runServer(args []string) error {
 	addr := fs.String("addr", ":9000", "listen address")
 	region := fs.String("region", "us-east-1", "region reported to clients")
 	domains := fs.String("domain", "", "comma-separated domains for virtual-hosted-style requests, e.g. s3.example.com")
+	websiteDomains := fs.String("website-domain", "", "comma-separated domains of the static website endpoint: <bucket>.<domain> serves the bucket as a website")
+	websiteAddr := fs.String("website-addr", "", "listen address that serves every request as a static website, by Host header; empty disables it")
 	accessKey := fs.String("access-key", os.Getenv("GIO_ACCESS_KEY"), "root access key (env GIO_ACCESS_KEY)")
 	secretKey := fs.String("secret-key", os.Getenv("GIO_SECRET_KEY"), "root secret key (env GIO_SECRET_KEY)")
 	tlsCert := fs.String("tls-cert", "", "TLS certificate file; enables HTTPS with --tls-key")
@@ -179,7 +182,11 @@ func runServer(args []string) error {
 			return err
 		}
 	}
+	keyMgr := &kms.Manager{Meta: store, MasterKey: masterKey, Region: *region}
 	srv := &s3api.Server{
+		KMSKeys: keyMgr,
+		KMS: &kms.Handler{Verifier: &auth.Verifier{Creds: keys, Sessions: issuer, Service: "kms"},
+			Keys: keyMgr, Logger: logger},
 		Engine:   eng,
 		Meta:     store,
 		Verifier: &auth.Verifier{Creds: keys, Sessions: issuer},
@@ -201,6 +208,11 @@ func runServer(args []string) error {
 	for _, d := range strings.Split(*domains, ",") {
 		if d = strings.TrimSpace(d); d != "" {
 			srv.Domains = append(srv.Domains, d)
+		}
+	}
+	for _, d := range strings.Split(*websiteDomains, ",") {
+		if d = strings.TrimSpace(d); d != "" {
+			srv.WebsiteDomains = append(srv.WebsiteDomains, d)
 		}
 	}
 
@@ -228,7 +240,7 @@ func runServer(args []string) error {
 	srv.StartFeed(ctx, *feedEvery)
 
 	servers := []*http.Server{httpSrv}
-	errc := make(chan error, 3)
+	errc := make(chan error, 4)
 	serve := func(s *http.Server) {
 		if *tlsCert != "" {
 			errc <- s.ListenAndServeTLS(*tlsCert, *tlsKey)
@@ -258,6 +270,17 @@ func runServer(args []string) error {
 		servers = append(servers, consoleSrv)
 		go serve(consoleSrv)
 		logger.Info("admin console", "url", scheme+"://"+displayHost(*consoleAddr))
+	}
+
+	if *websiteAddr != "" {
+		var webHandler http.Handler = srv.WebsiteHandler()
+		if node != nil {
+			webHandler = node.Handler("s3", webHandler)
+		}
+		webSrv := &http.Server{Addr: *websiteAddr, Handler: webHandler, ReadHeaderTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
+		servers = append(servers, webSrv)
+		go serve(webSrv)
+		logger.Info("static website endpoint", "addr", *websiteAddr)
 	}
 
 	if *metricsAddr != "" {

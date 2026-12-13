@@ -370,9 +370,10 @@ func TestSSES3(t *testing.T) {
 	if got := e.get("enc", "copy"); got != string(body) {
 		t.Fatal("copy of encrypted object differs")
 	}
+	e.h.KMSKeys = nil
 	if _, err := e.client.PutObject(ctx, &s3.PutObjectInput{Bucket: aws.String("enc"), Key: aws.String("kms"), Body: strings.NewReader("x"),
 		ServerSideEncryption: types.ServerSideEncryptionAwsKms}); errCode(err) != "NotImplemented" {
-		t.Fatalf("kms: %v", err)
+		t.Fatalf("kms without a key service: %v", err)
 	}
 }
 
