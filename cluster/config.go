@@ -9,9 +9,6 @@
 package cluster
 
 import (
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,9 +16,9 @@ import (
 	"net/url"
 	"os"
 	"sort"
-	"strconv"
 	"strings"
-	"time"
+
+	"github.com/gsoultan/gio/internal/nodeauth"
 )
 
 // NodeSpec describes one node.
@@ -146,35 +143,9 @@ func (m Members) ids(states ...string) []string {
 	return out
 }
 
-// Internal requests carry X-Gio-Auth: <unix time>:<hex HMAC-SHA256 of
-// "method\npath\ntime"> keyed by the cluster secret.
-const authHeader = "X-Gio-Auth"
+// Internal requests are signed with the cluster secret; see nodeauth.
+const authHeader = nodeauth.Header
 
-func sign(secret, method, path string, t time.Time) string {
-	ts := strconv.FormatInt(t.Unix(), 10)
-	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte(method + "\n" + path + "\n" + ts))
-	return ts + ":" + hex.EncodeToString(mac.Sum(nil))
-}
+func signRequest(secret string, r *http.Request) { nodeauth.SignRequest(secret, r) }
 
-func signRequest(secret string, r *http.Request) {
-	r.Header.Set(authHeader, sign(secret, r.Method, r.URL.EscapedPath(), time.Now()))
-}
-
-func verify(secret string, r *http.Request) bool {
-	v := r.Header.Get(authHeader)
-	ts, _, ok := strings.Cut(v, ":")
-	if !ok {
-		return false
-	}
-	sec, err := strconv.ParseInt(ts, 10, 64)
-	if err != nil {
-		return false
-	}
-	t := time.Unix(sec, 0)
-	if d := time.Since(t); d > 5*time.Minute || d < -5*time.Minute {
-		return false
-	}
-	want := sign(secret, r.Method, r.URL.EscapedPath(), t)
-	return hmac.Equal([]byte(v), []byte(want))
-}
+func verify(secret string, r *http.Request) bool { return nodeauth.Verify(secret, r) }

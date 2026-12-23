@@ -21,6 +21,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+
+	"github.com/gsoultan/gio/internal/cutoff"
 )
 
 const (
@@ -146,7 +148,8 @@ func NewEncryptReader(src io.Reader, dataKey, prefix []byte) (io.Reader, error) 
 	if len(prefix) != PrefixSize {
 		return nil, errors.New("sse: bad nonce prefix")
 	}
-	return &encryptReader{g: g, prefix: prefix, src: src,
+	// A cut source must fail, not be sealed as a complete object.
+	return &encryptReader{g: g, prefix: prefix, src: cutoff.Reader(src),
 		cur: make([]byte, 0, ChunkSize), next: make([]byte, ChunkSize)}, nil
 }
 

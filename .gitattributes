@@ -1,0 +1,3 @@
+*.shards binary
+testdata/engine/vectors/* -text
+testdata/engine/golden/index.txt -text

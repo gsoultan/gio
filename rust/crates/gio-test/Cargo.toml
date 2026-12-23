@@ -1,0 +1,22 @@
+[package]
+name = "gio-test"
+description = "Property tests, benchmarks and the engine contract for gio's own tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+gio-types.workspace = true
+
+[dev-dependencies]
+gio-crypto.workspace = true
+
+# Test support fails by panicking, so the panic lints do not apply.
+[lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

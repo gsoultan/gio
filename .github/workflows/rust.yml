@@ -1,0 +1,78 @@
+name: rust
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: rust
+
+jobs:
+  test:
+    name: tests, lints and no-panic check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The hashes have separate code for each processor.
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --release
+      - run: cargo doc --workspace --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # macOS ships a bash without mapfile, and compiles the same ARM code.
+      - if: runner.os == 'Linux'
+        run: ci/no-panic.sh
+      - name: benchmarks run
+        run: cargo bench --workspace --locked --benches
+
+  dependencies:
+    name: no third-party crates, and builds with Rust 1.89
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable 1.89 --profile minimal && rustup default stable
+      - run: ci/check-deps.sh
+      - run: cargo +1.89 check --workspace --locked
+
+  miri:
+    name: Miri (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The last is big-endian, and runs the portable code.
+        target: [x86_64-unknown-linux-gnu, s390x-unknown-linux-gnu]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
+      - run: cargo +nightly miri test --workspace --locked --lib --tests --target ${{ matrix.target }}
+        env:
+          MIRIFLAGS: -Zmiri-symbolic-alignment-check -Zmiri-strict-provenance -Zmiri-disable-isolation
+
+  fuzz:
+    name: fuzz with AddressSanitizer (${{ matrix.target }}, 60 s)
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [decode, text, hash]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install nightly --profile minimal
+      - run: cargo install cargo-fuzz --locked
+      - run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=60 -max_len=3000

@@ -1,0 +1,37 @@
+# Fuzzing runs in CI only. This is a workspace of its own, so its third-party
+# crates never reach the lock file of what ships.
+[package]
+name = "gio-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+gio-codec = { path = "../crates/gio-codec" }
+gio-crypto = { path = "../crates/gio-crypto" }
+gio-obs = { path = "../crates/gio-obs" }
+gio-types = { path = "../crates/gio-types" }
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "text"
+path = "fuzz_targets/text.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "hash"
+path = "fuzz_targets/hash.rs"
+test = false
+doc = false

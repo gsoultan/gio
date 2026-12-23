@@ -289,6 +289,7 @@ browser ─────► console (sessions, admin API) ──┘             �
 ```
 
 - `engine` stores opaque blobs on local disk. Each write goes to a temp file, is fsynced, then renamed, so a crash never exposes a partial blob.
+- The engine can run in another process: `gio server --engine unix:/path/to/socket --engine-secret-file FILE` stores blobs through the [blob API](docs/blob-api.md), which `gio engine` serves. This is how the engine will move to Rust.
 - `meta` keeps buckets, object versions, multipart state and console users in bbolt, an embedded ordered key-value store. Keys sort bytewise, so listing is a range scan. Versions of a key sort newest first, and the latest non-deleted version is also kept in a separate index so plain listings skip old versions and delete markers.
 - `s3api` writes the blob first and then commits the metadata record in one transaction. A crash can leave an unreferenced blob behind, but never a key pointing at missing bytes. Conditional writes are checked inside that transaction, so they are atomic.
 - Completing a multipart upload writes a manifest of the part blobs. No bytes are copied, however large the object.
@@ -303,7 +304,10 @@ scripts/smoke-awscli.sh             # aws CLI against a running server (see the 
 scripts/s3-tests.sh                 # Ceph s3-tests conformance suite, writes s3-tests-report.txt
 scripts/cluster-test.sh             # three-node cluster: kill -9 nodes, check that no data is lost
 scripts/crash-test.sh               # kill -9 a server during writes, check every object reads back
+scripts/bench.sh                    # throughput, latency, memory and processor time (bench/README.md)
 ```
+
+`ENGINE=remote scripts/s3-tests.sh` runs the suite with the blobs in a second process. The engines are also tested against the language-neutral files in [testdata/engine](testdata/engine/README.md), which the Rust port in [rust/](rust/README.md) shares.
 
 CI runs all of them on every pull request. The s3-tests job fails if fewer than MIN_PASSED tests pass (see `scripts/s3-tests.sh`), so regressions show up while unimplemented features are still expected to fail.
 

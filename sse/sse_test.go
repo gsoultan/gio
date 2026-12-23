@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"testing"
+	"testing/iotest"
 )
 
 func TestRoundTripAndRanges(t *testing.T) {
@@ -87,4 +88,19 @@ func mustSeal(t *testing.T, key []byte) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// A source that is cut off reports io.ErrUnexpectedEOF, which must not be
+// taken for the end of the object.
+func TestCutSourceIsAnError(t *testing.T) {
+	for _, n := range []int{0, 1, 500, ChunkSize, ChunkSize + 1} {
+		src := io.MultiReader(bytes.NewReader(make([]byte, n)), iotest.ErrReader(io.ErrUnexpectedEOF))
+		enc, err := NewEncryptReader(src, NewKey(), NewPrefix())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadAll(enc); !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("cut after %d bytes: %v", n, err)
+		}
+	}
 }

@@ -14,6 +14,9 @@
 //	gio cluster status --cluster cluster.json --node http://10.0.0.1:9000
 //	gio cluster add    --cluster cluster.json --node ... --id n4 --raft 10.0.0.4:9100 --url http://10.0.0.4:9000
 //	gio cluster remove --cluster cluster.json --node ... --id n2
+//
+// With --engine, blobs are stored by another process that serves the blob
+// API (docs/blob-api.md), such as "gio engine".
 package main
 
 import (
@@ -53,13 +56,14 @@ import (
 var version = "dev"
 
 func main() {
-	if len(os.Args) < 2 || (os.Args[1] != "server" && os.Args[1] != "cluster") {
-		fmt.Fprintln(os.Stderr, "usage: gio server [flags]\n       gio cluster status|add|remove|heal [flags]\n\nRun 'gio server -h' for flags.")
-		os.Exit(2)
+	commands := map[string]func([]string) error{"server": runServer, "cluster": runCluster, "engine": runEngine}
+	var run func([]string) error
+	if len(os.Args) > 1 {
+		run = commands[os.Args[1]]
 	}
-	run := runServer
-	if os.Args[1] == "cluster" {
-		run = runCluster
+	if run == nil {
+		fmt.Fprintln(os.Stderr, "usage: gio server [flags]\n       gio cluster status|add|remove|heal [flags]\n       gio engine [flags]\n\nRun 'gio server -h' for flags.")
+		os.Exit(2)
 	}
 	if err := run(os.Args[2:]); err != nil {
 		fmt.Fprintln(os.Stderr, "gio:", err)
@@ -95,6 +99,8 @@ func runServer(args []string) error {
 	raftBind := fs.String("raft-bind", "", "address the Raft transport listens on; defaults to the node's raft address")
 	healEvery := fs.Duration("heal-interval", time.Hour, "how often the cluster leader checks and repairs every object's shards")
 	scrubEvery := fs.Duration("scrub-interval", 24*time.Hour, "how often each node verifies its shards' checksums; 0 disables")
+	engineAddr := fs.String("engine", "", "blob engine in another process: http://host:port or unix:/path/to/socket; default stores blobs under the data directory")
+	engineSecret := fs.String("engine-secret-file", os.Getenv("GIO_ENGINE_SECRET_FILE"), "file with the secret shared with the blob engine (env GIO_ENGINE_SECRET_FILE)")
 	verbose := fs.Bool("v", false, "log every request")
 	fs.Parse(args)
 
@@ -108,6 +114,9 @@ func runServer(args []string) error {
 		return err
 	}
 	if *clusterFile != "" {
+		if *engineAddr != "" {
+			return errors.New("--engine is for a single node; a cluster stores blobs on its own nodes")
+		}
 		// Every node must agree on the root key and the master key.
 		if *accessKey == "" || *secretKey == "" {
 			return errors.New("cluster mode needs --access-key and --secret-key (or GIO_ACCESS_KEY and GIO_SECRET_KEY), the same on every node")
@@ -164,11 +173,10 @@ func runServer(args []string) error {
 		eng = node.Engine
 		logger.Info("cluster node started", "node", *nodeID, "data", cfg.Data, "parity", cfg.Parity)
 	} else {
-		fsEng, err := engine.NewFS(filepath.Join(*dataDir, "engine"))
+		eng, err = openEngine(*engineAddr, *engineSecret, filepath.Join(*dataDir, "engine"))
 		if err != nil {
 			return err
 		}
-		eng = fsEng
 	}
 
 	keys := &users.Store{Root: creds, File: fileUsers, Meta: store, MasterKey: masterKey}
