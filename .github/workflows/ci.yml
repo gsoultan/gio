@@ -22,6 +22,11 @@ jobs:
         run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - name: unit and SDK tests
         run: go test -race -count=1 ./...
+      - name: golden files are what the code writes
+        # A difference means that the format on disk changed.
+        run: |
+          go run ./cmd/gio-golden
+          git status --porcelain testdata | tee /dev/stderr | (! grep -q .)
 
   awscli-smoke:
     runs-on: ubuntu-latest
@@ -52,7 +57,14 @@ jobs:
   s3-tests:
     # Ceph's S3 conformance suite. Fails only if the pass count drops
     # below MIN_PASSED in scripts/s3-tests.sh.
+    # "remote" stores the blobs in a second process, over the blob API.
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [local, remote]
     runs-on: ubuntu-latest
+    env:
+      ENGINE: ${{ matrix.engine }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -66,7 +78,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: s3-tests-report
+          name: s3-tests-report-${{ matrix.engine }}
           path: s3-tests-report.txt
 
   cluster:

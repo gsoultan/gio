@@ -1,0 +1,107 @@
+# What the erasure-coding engine does when nodes fail. README.md explains
+# the format.
+
+case round trip at every edge of the block and small sizes
+  cluster nodes=5 data=3 parity=2 block=65536 small=1024
+  put empty len=0 md5=d41d8cd98f00b204e9800998ecf8427e
+  put one seed=2 len=1 md5=bda95b04f2968764a28200e468c77a17
+  put mirrored seed=1 len=1000 md5=8b282760f41725ab9c0b3b493c9c887a
+  put largest-small seed=3 len=1024 md5=367232773730cc82c49ac619d4fe76ca
+  put under-block seed=4 len=65535 md5=c2efa3ab4b218154468eb117c7883153
+  put block seed=4 len=65536 md5=d23d299f4a121a350764e33b4d776a5a
+  put blocks seed=6 len=204807 md5=1fc4e82d7b3dff0b95a8ae458871d6e9
+  get empty
+  get one
+  get mirrored
+  get mirrored off=333 n=500
+  get largest-small
+  get under-block
+  get under-block off=21845 n=32767
+  get block
+  get blocks
+  get blocks off=68269 n=102403
+  stat blocks len=204807 md5=1fc4e82d7b3dff0b95a8ae458871d6e9
+  shards mirrored count=3
+  shards blocks count=5
+
+case reads survive the loss of as many nodes as there are parity shards
+  cluster nodes=5 data=3 parity=2 block=65536 small=1024
+  put big seed=7 len=307200
+  put small seed=8 len=500
+  down big rank=0
+  down big rank=1
+  get big
+  get big off=102400 n=5
+  get small
+
+case too many lost nodes is an error, not wrong data
+  cluster nodes=5 data=3 parity=2 block=65536 small=1024
+  put big seed=7 len=307200
+  down big rank=1
+  down big rank=2
+  down big rank=3
+  fails get big
+
+case corruption is found and repaired on read
+  cluster nodes=5 data=3 parity=2 block=65536 small=1024
+  put big seed=7 len=307200
+  scrub big shard=0
+  corrupt big shard=0 at=10
+  fails scrub big shard=0
+  get big
+
+case corruption of a checksum is found
+  cluster nodes=5 data=3 parity=2 block=65536 small=1024
+  put big seed=7 len=307200
+  corrupt big shard=1 at=0
+  fails scrub big shard=1
+  get big
+
+case corruption beyond the parity is an error, not wrong data
+  cluster nodes=3 data=2 parity=1 block=65536 small=1024
+  put big seed=7 len=307200
+  corrupt big shard=0 at=10
+  corrupt big shard=2 at=10
+  fails get big
+
+case delete removes every shard
+  cluster nodes=5 data=3 parity=2 block=65536 small=1024
+  put big seed=7 len=307200
+  delete big
+  shards big count=0
+  missing big
+
+case a write needs its quorum
+  cluster nodes=3 data=2 parity=1 small=10
+  down node=n1
+  put a seed=9 len=5000
+  down node=n2
+  fails put b seed=9 len=5000
+  up
+  get a
+  shards b count=0
+
+case a broken source leaves no shards
+  cluster nodes=3 data=2 parity=1 block=4096 small=10
+  fails put a seed=9 len=50000 break-at=30000
+  shards a count=0
+  missing a
+
+case a source that is cut off leaves no shards
+  cluster nodes=3 data=2 parity=1 block=4096 small=10
+  fails put a seed=9 len=50000 cut-at=5
+  missing a
+  fails put a seed=9 len=50000 cut-at=30000
+  shards a count=0
+  missing a
+
+case heal rebuilds a lost shard and rebalances onto new nodes
+  cluster nodes=4 data=2 parity=2 block=4096 small=10
+  put a seed=10 len=50000
+  wipe a rank=0
+  heal a rebuilt=1
+  placed a count=4
+  add-nodes count=2
+  heal a
+  placed a count=4
+  get a

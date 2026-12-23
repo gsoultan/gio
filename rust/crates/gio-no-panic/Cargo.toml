@@ -1,0 +1,17 @@
+[package]
+name = "gio-no-panic"
+description = "Compiled by ci/no-panic.sh, which looks for panics in the result"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+gio-codec.workspace = true
+gio-crypto.workspace = true
+gio-obs.workspace = true
+gio-types.workspace = true
+
+[lints]
+workspace = true

@@ -89,10 +89,21 @@ email = account2@ceph.com
 EOF
 
 rm -rf "$work/data"
+pids=()
+trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
+# ENGINE=remote stores the blobs in a second process, over the blob API.
+engine_flags=()
+if [ "${ENGINE:-}" = remote ]; then
+  head -c 32 /dev/urandom | base64 > "$work/engine.secret"
+  "$work/gio" engine --data "$work/data/engine" --addr "unix:$work/engine.sock" \
+    --secret-file "$work/engine.secret" > "$work/engine.log" 2>&1 &
+  pids+=("$!")
+  engine_flags=(--engine "unix:$work/engine.sock" --engine-secret-file "$work/engine.secret")
+fi
 GIO_ACCESS_KEY=s3testmain00000 GIO_SECRET_KEY=s3testmainsecret0000000000000000 \
-  "$work/gio" server --data "$work/data" --addr "127.0.0.1:$PORT" --users "$work/users.json" --console-addr "" --insecure-ssec > "$work/gio.log" 2>&1 &
-gio_pid=$!
-trap 'kill $gio_pid 2>/dev/null || true' EXIT
+  "$work/gio" server --data "$work/data" --addr "127.0.0.1:$PORT" --users "$work/users.json" --console-addr "" --insecure-ssec \
+  "${engine_flags[@]}" > "$work/gio.log" 2>&1 &
+pids+=("$!")
 sleep 1
 
 # SSE-KMS tests name two keys; create them in gio's built-in KMS.

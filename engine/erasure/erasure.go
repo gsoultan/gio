@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/gsoultan/gio/engine"
+	"github.com/gsoultan/gio/internal/cutoff"
 	"github.com/klauspost/reedsolomon"
 )
 
@@ -256,6 +257,8 @@ func (e *Engine) Put(ctx context.Context, id engine.BlobID, r io.Reader) (engine
 	if len(active) == 0 {
 		return info, errors.New("erasure: no active nodes")
 	}
+	// A cut upload must fail, not pass for a short last block.
+	r = cutoff.Reader(r)
 	bs := e.blockSize()
 	// Read ahead to choose between mirroring and erasure coding.
 	head := make([]byte, max(bs, e.smallSize())+1)

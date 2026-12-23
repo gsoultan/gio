@@ -66,6 +66,17 @@ func (m *Mem) Stat(_ context.Context, id BlobID) (BlobInfo, error) {
 	return BlobInfo{Size: int64(len(b)), MD5: md5.Sum(b)}, nil
 }
 
+// Size implements Sizer.
+func (m *Mem) Size(_ context.Context, id BlobID) (int64, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	b, ok := m.blobs[id]
+	if !ok {
+		return 0, ErrNotFound
+	}
+	return int64(len(b)), nil
+}
+
 // Len reports how many blobs are stored. Tests use it to check for leaks.
 func (m *Mem) Len() int {
 	m.mu.RLock()

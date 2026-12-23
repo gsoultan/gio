@@ -74,3 +74,9 @@ type Engine interface {
 	// Stat returns the blob's size and checksum.
 	Stat(ctx context.Context, id BlobID) (BlobInfo, error)
 }
+
+// Sizer is implemented by engines that can report a blob's size without
+// reading the blob, which Stat may have to do to compute its checksum.
+type Sizer interface {
+	Size(ctx context.Context, id BlobID) (int64, error)
+}

@@ -136,6 +136,18 @@ func (f *FS) Stat(_ context.Context, id BlobID) (BlobInfo, error) {
 	return info, nil
 }
 
+// Size implements Sizer.
+func (f *FS) Size(_ context.Context, id BlobID) (int64, error) {
+	st, err := os.Stat(f.path(id))
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	return st.Size(), nil
+}
+
 func (f *FS) String() string { return fmt.Sprintf("fs(%s)", f.root) }
 
 func syncDir(dir string) error {

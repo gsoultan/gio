@@ -1,0 +1,69 @@
+# What every engine.Engine does. README.md explains the format.
+
+case round trip
+  put a seed=3 len=17 md5=bb2cd66406e720a31f2bff2f553676fd
+  get a
+  stat a len=17 md5=bb2cd66406e720a31f2bff2f553676fd
+
+case ranges
+  put a seed=3 len=17
+  get a off=7 n=3
+  get a off=7
+  get a off=11 n=100
+  get a off=16 n=1
+  get a off=0 n=17
+  get a off=5 n=0
+  get a off=17
+  get a off=17 n=5
+
+case empty blob
+  put a len=0 md5=d41d8cd98f00b204e9800998ecf8427e
+  get a
+  get a n=0
+  stat a len=0 md5=d41d8cd98f00b204e9800998ecf8427e
+
+case blob larger than a block
+  put a seed=5 len=1048583 md5=0797951ffbee63af7a3a2b8334cb05e6
+  get a
+  get a off=1048570
+  get a off=65530 n=70000
+  stat a len=1048583 md5=0797951ffbee63af7a3a2b8334cb05e6
+
+case delete
+  put a seed=1 len=1000
+  delete a
+  missing a
+  delete a
+
+case blob that was never written
+  missing a
+  delete a
+
+case a broken source stores nothing
+  fails put a seed=1 len=1000 break-at=3
+  missing a
+
+case a source that breaks at once stores nothing
+  fails put a seed=1 len=1000 break-at=0
+  missing a
+
+case a large source that breaks late stores nothing
+  fails put a seed=5 len=3000000 break-at=2999999
+  missing a
+
+case a source that is cut off stores nothing
+  fails put a seed=1 len=1000 cut-at=0
+  missing a
+  fails put a seed=1 len=1000 cut-at=500
+  missing a
+  fails put a seed=5 len=3000000 cut-at=1048576
+  missing a
+  fails put a seed=5 len=3000000 cut-at=2000000
+  missing a
+
+case blobs are independent
+  put a seed=1 len=1000
+  put b seed=2 len=2000
+  delete a
+  missing a
+  get b

@@ -1,0 +1,39 @@
+# gio in Rust
+
+The engine below gio's S3 gateway, being ported from Go layer by layer. The
+plan's Phase 0, the foundations, is here. Nothing in this directory serves
+requests yet.
+
+| Crate | Holds |
+|---|---|
+| `gio-types` | blob ids, blob information, errors, hex |
+| `gio-crypto` | SHA-256 and HMAC (SHA-NI, ARMv8), MD5, CRC-32C from `bytesum` |
+| `gio-codec` | varints, fields and checksummed records for logs, pages and messages |
+| `gio-obs` | Prometheus metrics, `key=value` logs, command-line flags |
+| `gio-test` | for tests only: property tests, benchmarks, an allocation counter, the engine contract |
+| `gio-no-panic` | for CI only: compiled to check that no request path can panic or allocate |
+
+## Rules, and what checks them
+
+| Rule | Check |
+|---|---|
+| No third-party crates, for tests either | `ci/check-deps.sh`: only `gio-*`, `kinetio*`, `looma`, `bytesum`, `bytehunt` |
+| No panics in library code | clippy denies `unwrap`, `expect`, indexing, unchecked arithmetic; `ci/no-panic.sh` searches the machine code |
+| No allocation on a request's path | `ci/no-panic.sh`, and tests with a counting allocator |
+| Memory safety | `forbid(unsafe_code)` everywhere but `gio-crypto` (the calls into processor-specific SHA-256 code, and an empty instruction in MD5) and the test allocator; Miri; fuzzing with AddressSanitizer |
+| Same answers as Go | the vectors, golden shard files and contract in [`testdata/engine`](../testdata/engine/README.md) |
+
+Fuzzing uses `cargo-fuzz`, in the separate workspace `fuzz/` that only CI
+builds.
+
+## Commands
+
+    cargo test --workspace
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo bench -p gio-crypto
+    ci/check-deps.sh && ci/no-panic.sh
+    cargo +nightly miri test --workspace --lib --tests   # MIRIFLAGS=-Zmiri-disable-isolation
+    cd fuzz && cargo +nightly fuzz run decode
+
+A failed property test prints a seed; `GIO_PROP_SEED=<seed>` runs that input
+again.
