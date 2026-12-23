@@ -31,6 +31,7 @@ type Provider struct {
 	JWKSURL string `json:"jwksUrl,omitempty"`
 
 	client  *http.Client
+	disc    *discovery
 	mu      sync.Mutex
 	keys    map[string]crypto.PublicKey
 	fetched time.Time
@@ -247,18 +248,67 @@ func (p *Provider) getJSON(ctx context.Context, url string, v any) error {
 	return json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(v)
 }
 
+type discovery struct {
+	Issuer                string `json:"issuer"`
+	JWKSURI               string `json:"jwks_uri"`
+	AuthorizationEndpoint string `json:"authorization_endpoint"`
+	TokenEndpoint         string `json:"token_endpoint"`
+	fetched               time.Time
+}
+
+// discover fetches the issuer's discovery document, cached for an hour.
+// The caller may hold p.mu, so the cache has its own lock.
+func (p *Provider) discover(ctx context.Context) (*discovery, error) {
+	discMu.Lock()
+	d := p.disc
+	discMu.Unlock()
+	if d != nil && time.Since(d.fetched) < time.Hour {
+		return d, nil
+	}
+	var nd discovery
+	if err := p.getJSON(ctx, strings.TrimRight(p.Issuer, "/")+"/.well-known/openid-configuration", &nd); err != nil {
+		if d != nil {
+			return d, nil
+		}
+		return nil, err
+	}
+	if nd.Issuer != p.Issuer {
+		return nil, errors.New("the discovery document does not match the issuer")
+	}
+	nd.fetched = time.Now()
+	discMu.Lock()
+	p.disc = &nd
+	discMu.Unlock()
+	return &nd, nil
+}
+
+var discMu sync.Mutex
+
+// Endpoints returns the provider's authorization and token endpoints,
+// from its discovery document.
+func (p *Provider) Endpoints(ctx context.Context) (authorize, token string, err error) {
+	d, err := p.discover(ctx)
+	if err != nil {
+		return "", "", fmt.Errorf("cannot fetch the discovery document of %s: %w", p.Issuer, err)
+	}
+	if d.AuthorizationEndpoint == "" || d.TokenEndpoint == "" {
+		return "", "", fmt.Errorf("%s does not publish authorization and token endpoints", p.Issuer)
+	}
+	return d.AuthorizationEndpoint, d.TokenEndpoint, nil
+}
+
+// HTTPClient is the client used to reach the provider.
+func (p *Provider) HTTPClient() *http.Client { return p.httpClient() }
+
 func (p *Provider) fetchKeys(ctx context.Context) (map[string]crypto.PublicKey, error) {
 	url := p.JWKSURL
 	if url == "" {
-		var disc struct {
-			Issuer  string `json:"issuer"`
-			JWKSURI string `json:"jwks_uri"`
-		}
-		if err := p.getJSON(ctx, strings.TrimRight(p.Issuer, "/")+"/.well-known/openid-configuration", &disc); err != nil {
+		disc, err := p.discover(ctx)
+		if err != nil {
 			return nil, err
 		}
-		if disc.Issuer != p.Issuer || disc.JWKSURI == "" {
-			return nil, errors.New("the discovery document does not match the issuer")
+		if disc.JWKSURI == "" {
+			return nil, errors.New("the discovery document has no jwks_uri")
 		}
 		url = disc.JWKSURI
 	}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/gsoultan/gio/auth"
 	"github.com/gsoultan/gio/engine"
+	"github.com/gsoultan/gio/kms"
 	"github.com/gsoultan/gio/meta"
 	"github.com/gsoultan/gio/s3err"
 	"github.com/gsoultan/gio/sts"
@@ -41,6 +42,9 @@ type Server struct {
 	// Domains enable virtual-hosted-style requests: a request to
 	// <bucket>.<domain> addresses <bucket>. Path-style always works.
 	Domains []string
+	// WebsiteDomains are the domains of the static website endpoint: a
+	// request to <bucket>.<website domain> is served as a website.
+	WebsiteDomains []string
 	// MinPartSize is the minimum size of every part but the last.
 	MinPartSize int64
 	Logger      *slog.Logger
@@ -64,6 +68,15 @@ type Server struct {
 	Targets *Targets
 	// STS, when set, serves Security Token Service calls sent to "/".
 	STS http.Handler
+	// KMS, when set, serves KMS key management calls sent to "/", and
+	// KMSKeys seals SSE-KMS data keys. Without KMSKeys, SSE-KMS requests
+	// are refused.
+	KMS     http.Handler
+	KMSKeys *kms.Manager
+	// LayoutEpoch, when set, counts changes of the cluster's erasure
+	// layout. When it moves past the last epoch the gateway finished, the
+	// leader rewrites every blob stored with another layout.
+	LayoutEpoch func() int
 
 	policies         policyCache
 	identityPolicies identityCache
@@ -73,6 +86,7 @@ type Server struct {
 	metrics          *serverMetrics
 
 	lifecycleActions atomic.Int64
+	relayout         relayoutState
 }
 
 func (s *Server) leader() bool { return s.IsLeader == nil || s.IsLeader() }
@@ -135,8 +149,16 @@ func (s *Server) ServeAs(w http.ResponseWriter, r *http.Request, creds auth.Cred
 }
 
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, pre *auth.Result) {
+	if pre == nil && s.isWebsite(r) {
+		s.serveWebsite(w, r)
+		return
+	}
 	if pre == nil && s.STS != nil && sts.IsRequest(r) {
 		s.STS.ServeHTTP(w, r)
+		return
+	}
+	if pre == nil && s.KMS != nil && kms.IsRequest(r) {
+		s.KMS.ServeHTTP(w, r)
 		return
 	}
 	req := &request{Request: r, id: newRequestID(), query: r.URL.Query()}
@@ -153,6 +175,14 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, pre *auth.Result)
 	res := pre
 	if pre == nil {
 		req.bucket, req.key = s.route(r)
+		s.applyCORS(rec, r, req.bucket)
+		if r.Method == http.MethodOptions {
+			req.auth = &auth.Result{Anonymous: true}
+			if err := s.preflight(rec, req); err != nil {
+				s.writeError(rec, req, err)
+			}
+			return
+		}
 		var err error
 		if res, err = s.Verifier.Verify(r); err != nil {
 			s.writeError(rec, req, err)
@@ -191,11 +221,9 @@ func (s *Server) route(r *http.Request) (bucket, key string) {
 // Subresources gio does not implement yet. Requests for them get a clean
 // NotImplemented error instead of being mistaken for a plain object call.
 var unsupportedSubresources = []string{
-	"accelerate", "acl", "analytics", "attributes", "cors",
+	"accelerate", "analytics", "attributes",
 	"intelligent-tiering", "inventory", "logging",
-	"metrics", "ownershipControls",
-	"publicAccessBlock", "requestPayment",
-	"restore", "torrent", "website",
+	"metrics", "publicAccessBlock", "requestPayment", "restore", "torrent",
 }
 
 func (req *request) has(q string) bool { return req.query.Has(q) }
@@ -209,11 +237,17 @@ func (s *Server) dispatch(w http.ResponseWriter, req *request) error {
 	}
 	for _, sub := range unsupportedSubresources {
 		if req.has(sub) {
-			if sub == "acl" && req.Method == http.MethodGet {
-				return s.getACL(w, req)
-			}
 			return s3err.NotImplemented.WithMessage("The " + sub + " subresource is not implemented.")
 		}
+	}
+	if req.has("acl") {
+		switch req.Method {
+		case http.MethodGet:
+			return s.getACL(w, req)
+		case http.MethodPut:
+			return s.putACL(w, req)
+		}
+		return s3err.MethodNotAllowed
 	}
 	if req.key == "" {
 		return s.dispatchBucket(w, req)
@@ -239,6 +273,12 @@ func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 			return s.putBucketReplication(w, req)
 		case req.has("object-lock"):
 			return s.putObjectLockConfiguration(w, req)
+		case req.has("ownershipControls"):
+			return s.putOwnershipControls(w, req)
+		case req.has("cors"):
+			return s.putBucketCORS(w, req)
+		case req.has("website"):
+			return s.putBucketWebsite(w, req)
 		case req.has("tagging"):
 			return s3err.NotImplemented
 		}
@@ -255,6 +295,12 @@ func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 			return s.deleteBucketLifecycle(w, req)
 		case req.has("replication"):
 			return s.deleteBucketReplication(w, req)
+		case req.has("ownershipControls"):
+			return s.deleteOwnershipControls(w, req)
+		case req.has("cors"):
+			return s.deleteBucketCORS(w, req)
+		case req.has("website"):
+			return s.deleteBucketWebsite(w, req)
 		case req.has("tagging"):
 			return s3err.NotImplemented
 		}
@@ -279,6 +325,12 @@ func (s *Server) dispatchBucket(w http.ResponseWriter, req *request) error {
 			return s.getBucketReplication(w, req)
 		case req.has("object-lock"):
 			return s.getObjectLockConfiguration(w, req)
+		case req.has("ownershipControls"):
+			return s.getOwnershipControls(w, req)
+		case req.has("cors"):
+			return s.getBucketCORS(w, req)
+		case req.has("website"):
+			return s.getBucketWebsite(w, req)
 		case req.has("uploads"):
 			return s.listMultipartUploads(w, req)
 		case req.has("versions"):

@@ -1,9 +1,12 @@
 package s3api
 
 import (
+	"context"
 	"errors"
+	"io"
 	"net/http"
 
+	"github.com/gsoultan/gio/meta"
 	"github.com/gsoultan/gio/s3err"
 	"github.com/gsoultan/gio/s3select"
 )
@@ -42,6 +45,16 @@ func (s *Server) selectObjectContent(w http.ResponseWriter, req *request) error 
 	if err != nil {
 		return err
 	}
+	if sq.IsParquet() {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		var flush func()
+		if f, ok := w.(http.Flusher); ok {
+			flush = f.Flush
+		}
+		ra := &objectReaderAt{s: s, ctx: req.Context(), o: o, dataKey: dataKey}
+		return logSelect(s, req, sq.RunParquet(req.Context(), ra, o.Size, w, flush))
+	}
 	start := sq.Range(o.Size)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
@@ -64,4 +77,27 @@ func logSelect(s *Server, req *request, err error) error {
 		s.log().Warn("SelectObjectContent stream failed", "id", req.id, "bucket", req.bucket, "key", req.key, "err", err)
 	}
 	return nil
+}
+
+// objectReaderAt gives random access to an object's plaintext, which
+// Parquet needs: its footer is at the end and columns are read by offset.
+type objectReaderAt struct {
+	s       *Server
+	ctx     context.Context
+	o       meta.Object
+	dataKey []byte
+}
+
+func (r *objectReaderAt) ReadAt(p []byte, off int64) (int, error) {
+	if off >= r.o.Size {
+		return 0, io.EOF
+	}
+	end := min(off+int64(len(p)), r.o.Size) - 1
+	rc := r.s.objectReader(r.ctx, r.o, off, end, r.dataKey)
+	defer rc.Close()
+	n, err := io.ReadFull(rc, p[:end-off+1])
+	if err == nil && n < len(p) {
+		err = io.EOF
+	}
+	return n, err
 }

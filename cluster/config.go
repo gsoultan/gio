@@ -73,8 +73,8 @@ func (c *Config) check() error {
 	if c.Data == 0 && c.Parity == 0 {
 		c.Data, c.Parity = 4, 2
 	}
-	if c.Data < 1 || c.Parity < 0 || c.Data+c.Parity > 255 {
-		return errors.New("data must be at least 1 and data+parity at most 255")
+	if err := CheckLayout(c.Data, c.Parity); err != nil {
+		return err
 	}
 	seen := map[string]bool{}
 	for _, n := range c.Nodes {
@@ -120,6 +120,20 @@ type Member struct {
 type Members struct {
 	Epoch int      `json:"epoch"`
 	Nodes []Member `json:"nodes"`
+	// Data and Parity, once set with SetLayout, replace the cluster
+	// file's counts for new blobs. LayoutEpoch counts layout changes, so
+	// the gateway knows when to rewrite existing blobs.
+	Data        int `json:"data,omitempty"`
+	Parity      int `json:"parity,omitempty"`
+	LayoutEpoch int `json:"layoutEpoch,omitempty"`
+}
+
+// CheckLayout validates erasure shard counts.
+func CheckLayout(data, parity int) error {
+	if data < 1 || parity < 0 || data+parity > 255 {
+		return errors.New("data must be at least 1 and data+parity at most 255")
+	}
+	return nil
 }
 
 const membersKey = "cluster.members"

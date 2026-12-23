@@ -136,4 +136,19 @@ leader > /dev/null
 reader=$l
 check_all "$reader" "${keys[@]}"
 
-printf '\ncluster exit gate passed: lost a node twice, lost no data\n'
+step "bring n$other back and change the erasure layout to 1+1"
+revive "$other"
+ld=$(leader)
+"$work/gio" cluster layout --cluster "$work/cluster.json" --node "$(url "$ld")" --data 1 --parity 1 > /dev/null
+relaid=""
+for _ in $(seq 120); do
+  sleep 1
+  rep="$(status "$(leader)" 2>/dev/null)" || continue
+  if echo "$rep" | grep -q '"layoutEpoch": 1' && echo "$rep" | grep -q '"relayoutDone": 1'; then
+    relaid=1; break
+  fi
+done
+[ -n "$relaid" ] || { echo "existing objects were never rewritten with the new layout" >&2; echo "$rep" >&2; exit 1; }
+check_all "$other" "${keys[@]}"
+
+printf '\ncluster exit gate passed: lost a node twice, lost no data, changed the layout live\n'

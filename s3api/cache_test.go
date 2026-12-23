@@ -6,10 +6,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 
 	"github.com/gsoultan/gio/s3api"
 )
@@ -125,5 +128,99 @@ func TestPullThroughCache(t *testing.T) {
 	_, err = cache.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("mirror"), Key: aws.String("e.txt")})
 	if errCode(err) != "ServiceUnavailable" {
 		t.Fatalf("upstream down: %v", err)
+	}
+}
+
+func TestCacheListingAndRevalidation(t *testing.T) {
+	up, cache := newEnv(t), newEnv(t)
+	ctx := context.Background()
+	up.mkBucket("origin")
+	cache.mkBucket("mirror")
+	cache.h.Targets = &s3api.Targets{
+		Replication: []s3api.ReplicationTarget{{ID: "origin", Endpoint: up.srv.URL, AccessKey: testAK, SecretKey: testSK, PathStyle: true}},
+		Cache: []s3api.CacheBucket{{Bucket: "mirror", Target: "origin", RemoteBucket: "origin", RemotePrefix: "pub/",
+			ListUpstream: true, RevalidateSeconds: 3600}},
+	}
+	for _, k := range []string{"a", "c", "e", "g", "dir/x", "dir/y"} {
+		up.put("origin", "pub/"+k, "up "+k)
+	}
+	up.put("origin", "other", "outside the prefix")
+	cache.put("mirror", "b", "local b")
+	cache.put("mirror", "f", "local f")
+	cache.get("mirror", "c") // cached copy
+
+	list := func(maxKeys int32, delim string) ([]string, []string) {
+		var keys, prefixes []string
+		in := &s3.ListObjectsV2Input{Bucket: aws.String("mirror"), MaxKeys: aws.Int32(maxKeys)}
+		if delim != "" {
+			in.Delimiter = aws.String(delim)
+		}
+		p := s3.NewListObjectsV2Paginator(cache.client, in)
+		for p.HasMorePages() {
+			page, err := p.NextPage(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, o := range page.Contents {
+				keys = append(keys, aws.ToString(o.Key))
+			}
+			for _, cp := range page.CommonPrefixes {
+				prefixes = append(prefixes, aws.ToString(cp.Prefix))
+			}
+		}
+		return keys, prefixes
+	}
+	for _, n := range []int32{1, 2, 3, 1000} {
+		keys, _ := list(n, "")
+		if got := strings.Join(keys, ","); got != "a,b,c,dir/x,dir/y,e,f,g" {
+			t.Fatalf("max-keys %d: %s", n, got)
+		}
+	}
+	keys, prefixes := list(2, "/")
+	if strings.Join(keys, ",") != "a,b,c,e,f,g" || strings.Join(prefixes, ",") != "dir/" {
+		t.Fatalf("delimited: %v %v", keys, prefixes)
+	}
+
+	// A fresh copy is served without asking upstream; no-cache forces a
+	// check, which picks up the new upstream version.
+	up.put("origin", "pub/c", "up c v2")
+	if got := cache.get("mirror", "c"); got != "up c" {
+		t.Fatalf("fresh copy: %q", got)
+	}
+	out, err := cache.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("mirror"), Key: aws.String("c"), ResponseCacheControl: nil},
+		func(o *s3.Options) {
+			o.APIOptions = append(o.APIOptions, addHeader("Cache-Control", "no-cache"))
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(out.Body)
+	out.Body.Close()
+	if string(body) != "up c v2" {
+		t.Fatalf("revalidated: %q", body)
+	}
+	// Past the revalidation period, a deleted upstream object goes too.
+	cache.h.Now = func() time.Time { return time.Now().Add(2 * time.Hour) }
+	if _, err := up.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String("origin"), Key: aws.String("pub/c")}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cache.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String("mirror"), Key: aws.String("c")}); errCode(err) != "NoSuchKey" {
+		t.Fatalf("deleted upstream: %v", err)
+	}
+	// Local writes are never revalidated away.
+	if got := cache.get("mirror", "b"); got != "local b" {
+		t.Fatal(got)
+	}
+}
+
+// addHeader is an SDK middleware that sets a request header.
+func addHeader(name, value string) func(*middleware.Stack) error {
+	return func(st *middleware.Stack) error {
+		return st.Build.Add(middleware.BuildMiddlewareFunc("gio-test-header", func(ctx context.Context, in middleware.BuildInput, next middleware.BuildHandler) (middleware.BuildOutput, middleware.Metadata, error) {
+			if r, ok := in.Request.(*smithyhttp.Request); ok {
+				r.Header.Set(name, value)
+			}
+			return next.HandleBuild(ctx, in)
+		}), middleware.After)
 	}
 }

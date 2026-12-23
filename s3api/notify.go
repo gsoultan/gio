@@ -27,6 +27,9 @@ type Targets struct {
 	// Cache lists the buckets that are pull-through caches of a bucket
 	// on a replication target.
 	Cache []CacheBucket `json:"cache,omitempty"`
+	// Tiers are remote storage tiers lifecycle transitions can move
+	// object versions to.
+	Tiers []Tier `json:"tiers,omitempty"`
 }
 
 // Webhook receives bucket events as S3 event notification JSON in a POST.
@@ -91,6 +94,15 @@ func LoadTargets(path string) (*Targets, error) {
 			return nil, fmt.Errorf("targets file %s: cache bucket %q listed twice", path, c.Bucket)
 		}
 		seen["c"+c.Bucket] = true
+	}
+	for _, tr := range t.Tiers {
+		if tr.StorageClass == "" || tr.StorageClass == classStandard || tr.Bucket == "" || !seen["r"+tr.Target] {
+			return nil, fmt.Errorf("targets file %s: tier %q needs a storageClass other than STANDARD, a bucket and the id of a replication target", path, tr.StorageClass)
+		}
+		if seen["t"+tr.StorageClass] {
+			return nil, fmt.Errorf("targets file %s: tier %q listed twice", path, tr.StorageClass)
+		}
+		seen["t"+tr.StorageClass] = true
 	}
 	return &t, nil
 }
