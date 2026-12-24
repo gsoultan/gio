@@ -1,10 +1,12 @@
 # gio
 
-gio is an S3-compatible object storage server written in Go. Point the aws CLI or any AWS SDK at it by changing only the endpoint URL.
+gio is an S3-compatible object storage server. Its storage engine is [moving to Rust](#move-to-rust). Point the aws CLI or any AWS SDK at it by changing only the endpoint URL.
 
 gio runs as a single server or as a cluster. It has object versioning, Object Lock, bucket policies and ACLs, temporary credentials through STS with OIDC login, encryption at rest with SSE-S3, SSE-C and SSE-KMS, lifecycle rules with transitions to remote storage tiers, S3 Select over CSV, JSON and Parquet, CORS, static website hosting, bucket replication, pull-through cache buckets, event notifications, Prometheus metrics and a web admin console with single sign-on. A cluster keeps its metadata in Raft and spreads object data across nodes with erasure coding, so it survives the loss of a node without losing data, and its erasure layout can change while it runs.
 
 ## Quick start
+
+Building the server needs Go 1.25 or later.
 
 ```sh
 go build -o gio ./cmd/gio
@@ -58,6 +60,8 @@ client := s3.New(s3.Options{
 | `--heal-interval` | `1h` | How often the cluster leader checks every object's shards |
 | `--scrub-interval` | `24h` | How often each node verifies its shard checksums; `0` disables |
 | `--tls-cert`, `--tls-key` | | Serve HTTPS, for the S3 API, the console and metrics |
+| `--engine` | | Blob engine in another process, `http://host:port` or `unix:/path/to/socket`; by default blobs are stored under `--data` |
+| `--engine-secret-file` | | File with the secret shared with that engine. Also `GIO_ENGINE_SECRET_FILE` |
 | `-v` | off | Log every request |
 
 ## Supported S3 API
@@ -361,6 +365,23 @@ browser ─────► console (sessions, admin API) ──┘             �
 - Completing a multipart upload writes a manifest of the part blobs. No bytes are copied, however large the object.
 
 In a cluster, `meta` sends each write transaction through Raft: the leader records the transaction's changes, and every node applies the same changes to its own bbolt file, skipping any it has already applied, so a restart that replays the log is harmless. `engine` becomes `engine/erasure` over `cluster`, which stores shards in each node's data directory and moves them between nodes over HTTP.
+
+## Move to Rust
+
+gio is being ported to Rust one layer at a time, starting with the storage engine. The Rust code is in [rust/](rust/README.md) and uses no third-party crates. The aims are lower memory use, higher throughput, no allocation while serving a request, and no panics.
+
+The server you build today is still the Go one. No Rust code serves requests yet.
+
+| Step | State |
+| --- | --- |
+| Foundations: hashes, record formats, logs and metrics in Rust, engine tests shared by Go and Rust, the [blob API](docs/blob-api.md), the [Go baseline](bench/README.md) | done |
+| Shard store | next |
+| Erasure coding, and the engine behind the blob API | planned |
+| Healing, scrubbing and rebalancing | planned |
+| Metadata store and Raft | planned |
+| S3 API and console | to be decided after the metadata store |
+
+The Go server and the Rust engine will talk through the blob API, so each step can replace its Go counterpart without changing the S3 API or the shard format on disk.
 
 ## Testing
 
