@@ -93,7 +93,7 @@ version = "0.1.0"
 [[package]]
 name = "kinetio"
 version = "0.3.4"
-source = "git+https://github.com/gsoultan/kinetio?rev=6966c144e8e741c150e732d8b4f9a40ca98c2498#6966c144e8e741c150e732d8b4f9a40ca98c2498"
+source = "git+https://github.com/gsoultan/kinetio?rev=dc3e109343fdb341d9af71a86a653b1d714b03b4#dc3e109343fdb341d9af71a86a653b1d714b03b4"
 dependencies = [
  "kinetio-macros",
 ]
@@ -101,7 +101,7 @@ dependencies = [
 [[package]]
 name = "kinetio-http"
 version = "0.2.5"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e#20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
 dependencies = [
  "kinetio-http-codec",
  "kinetio-http-compress",
@@ -117,7 +117,7 @@ dependencies = [
 [[package]]
 name = "kinetio-http-codec"
 version = "0.2.5"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e#20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
 dependencies = [
  "kinetio-http-core",
 ]
@@ -125,17 +125,17 @@ dependencies = [
 [[package]]
 name = "kinetio-http-compress"
 version = "0.2.5"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e#20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
 
 [[package]]
 name = "kinetio-http-core"
 version = "0.2.5"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e#20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
 
 [[package]]
 name = "kinetio-http-grpc"
 version = "0.2.5"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e#20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
 dependencies = [
  "kinetio-http-compress",
  "kinetio-http-core",
@@ -147,7 +147,7 @@ dependencies = [
 [[package]]
 name = "kinetio-http-io"
 version = "0.2.5"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e#20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
 dependencies = [
  "kinetio",
  "kinetio-http-codec",
@@ -159,17 +159,17 @@ dependencies = [
 [[package]]
 name = "kinetio-http-json"
 version = "0.2.5"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e#20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
 
 [[package]]
 name = "kinetio-http-macros"
 version = "0.2.5"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e#20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
 
 [[package]]
 name = "kinetio-http-protobuf"
 version = "0.2.5"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e#20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
 dependencies = [
  "kinetio-http-json",
 ]
@@ -177,7 +177,7 @@ dependencies = [
 [[package]]
 name = "kinetio-http-service"
 version = "0.2.5"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e#20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
 dependencies = [
  "kinetio-http-core",
 ]
@@ -185,4 +185,4 @@ dependencies = [
 [[package]]
 name = "kinetio-macros"
 version = "0.3.4"
-source = "git+https://github.com/gsoultan/kinetio?rev=6966c144e8e741c150e732d8b4f9a40ca98c2498#6966c144e8e741c150e732d8b4f9a40ca98c2498"
+source = "git+https://github.com/gsoultan/kinetio?rev=dc3e109343fdb341d9af71a86a653b1d714b03b4#dc3e109343fdb341d9af71a86a653b1d714b03b4"
