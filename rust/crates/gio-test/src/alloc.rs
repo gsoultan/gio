@@ -10,6 +10,9 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+static TOTAL: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static COUNT: Cell<u64> = const { Cell::new(0) };
@@ -19,12 +22,13 @@ thread_local! {
 pub struct Counting;
 
 fn add_one() {
+    TOTAL.fetch_add(1, Relaxed);
     // Not available while a thread is being taken down, which no test measures.
     let _ = COUNT.try_with(|count| count.set(count.get() + 1));
 }
 
-// SAFETY: every call goes to `System` unchanged. Counting touches only a
-// thread-local integer that needs no allocation and no destructor.
+// SAFETY: every call goes to `System` unchanged. Counting touches only integers
+// that need no allocation and no destructor.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         add_one();
@@ -48,6 +52,12 @@ unsafe impl GlobalAlloc for Counting {
         // SAFETY: as above.
         unsafe { System.dealloc(ptr, layout) }
     }
+}
+
+/// How often the whole process has allocated, to compare before and after work
+/// that spans threads. Needs [`Counting`] as the global allocator.
+pub fn total() -> u64 {
+    TOTAL.load(Relaxed)
 }
 
 /// Runs `work` and returns how often it allocated on this thread. Needs

@@ -12,13 +12,19 @@
 #
 #   scripts/crash-test.sh            # needs go, aws, curl, sha256sum
 #   ROUNDS=20 scripts/crash-test.sh
+#   SIDECAR=1 scripts/crash-test.sh  # needs cargo too
+#
+# With SIDECAR=1 the server is a cluster of one node, whose shards gio-node
+# keeps. In odd rounds only gio-node is killed, in even ones both.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="$(mktemp -d)"
 pid=""
+sidecar=""
 cleanup() {
   exec 2>/dev/null
+  [ -n "$sidecar" ] && kill -9 "$sidecar" 2>/dev/null || true
   [ -n "$pid" ] && kill -9 "$pid" 2>/dev/null || true
   jobs -p | xargs -r kill -9 2>/dev/null || true
   if [ "${KEEP:-}" = "" ]; then rm -rf "$work"; else echo "kept $work"; fi
@@ -36,12 +42,36 @@ url="http://127.0.0.1:$port"
 s3() { aws --endpoint-url "$url" "$@"; }
 
 go build -o "$work/gio" "$root/cmd/gio"
+more=()
+if [ -n "${SIDECAR:-}" ]; then
+  (cd "$root/rust" && cargo build --release --locked --quiet -p gio-node)
+  head -c 32 /dev/urandom | base64 > "$work/master.key"
+  cat > "$work/cluster.json" <<EOF
+{"secret": "$(head -c 32 /dev/urandom | base64)", "data": 1, "parity": 0,
+ "nodes": [{"id": "n1", "raft": "127.0.0.1:$((port + 1))", "url": "$url"}]}
+EOF
+  more=(--cluster "$work/cluster.json" --node-id n1 --master-key-file "$work/master.key"
+    --shard-store "http://127.0.0.1:$((port + 2))")
+fi
+start_sidecar() {
+  [ -n "${SIDECAR:-}" ] || return 0
+  "$root/rust/target/release/gio-node" --data "$work/data/cluster" --addr "127.0.0.1:$((port + 2))" \
+    --cluster "$work/cluster.json" >> "$work/gio.log" 2>&1 &
+  sidecar=$!
+  for _ in $(seq 100); do
+    curl -s -o /dev/null "http://127.0.0.1:$((port + 2))/" && return
+    sleep 0.1
+  done
+  echo "gio-node did not start" >&2; tail -20 "$work/gio.log" >&2; exit 1
+}
 start() {
+  start_sidecar
   "$work/gio" server --data "$work/data" --addr "127.0.0.1:$port" --console-addr "" \
-    --access-key $ak --secret-key $sk >> "$work/gio.log" 2>&1 &
+    --access-key $ak --secret-key $sk ${more[@]+"${more[@]}"} >> "$work/gio.log" 2>&1 &
   pid=$!
   for _ in $(seq 100); do
-    curl -s -o /dev/null "$url/" && return
+    # A cluster answers 503 until it has a leader.
+    case "$(curl -s -o /dev/null -w '%{http_code}' "$url/")" in 000|503) ;; *) return ;; esac
     sleep 0.1
   done
   echo "gio did not start" >&2; tail -20 "$work/gio.log" >&2; exit 1
@@ -82,9 +112,15 @@ for round in $(seq "$rounds"); do
     writers+=("$!")
   done
   sleep "0.$((RANDOM % 9 + 1))"
-  kill -9 "$pid"; wait "$pid" 2>/dev/null || true
-  for w in "${writers[@]}"; do wait "$w" 2>/dev/null || true; done
-  start
+  if [ -n "$sidecar" ]; then kill -9 "$sidecar"; wait "$sidecar" 2>/dev/null || true; fi
+  if [ -n "$sidecar" ] && [ $((round % 2)) = 1 ]; then
+    start_sidecar
+    for w in "${writers[@]}"; do wait "$w" 2>/dev/null || true; done
+  else
+    kill -9 "$pid"; wait "$pid" 2>/dev/null || true
+    for w in "${writers[@]}"; do wait "$w" 2>/dev/null || true; done
+    start
+  fi
 
   checked=0
   for bucket in crash plain; do

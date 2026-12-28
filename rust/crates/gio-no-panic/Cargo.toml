@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 gio-codec.workspace = true
 gio-crypto.workspace = true
+gio-format.workspace = true
 gio-obs.workspace = true
 gio-types.workspace = true
 

@@ -143,9 +143,17 @@ func (n *Node) apiHandler() http.Handler {
 		n.TriggerHeal()
 		w.WriteHeader(http.StatusAccepted)
 	}))
+	shards := http.Handler(mux)
+	if n.shardURL != "" {
+		shards = n.shardProxy()
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !verify(n.cfg.Secret, r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, shardPrefix) {
+			shards.ServeHTTP(w, r)
 			return
 		}
 		mux.ServeHTTP(w, r)

@@ -16,9 +16,19 @@ publish = false
 bytesum = "0.1.0"
 gio-codec = { path = "crates/gio-codec" }
 gio-crypto = { path = "crates/gio-crypto" }
+gio-format = { path = "crates/gio-format" }
 gio-obs = { path = "crates/gio-obs" }
+gio-store = { path = "crates/gio-store" }
 gio-test = { path = "crates/gio-test" }
 gio-types = { path = "crates/gio-types" }
+kinetio = "0.3.4"
+kinetio-http = "0.2.5"
+
+# Until the releases with what gio-store and gio-node need: files renamed and
+# directories listed by kinetio, bodies streamed by kinetio-http.
+[patch.crates-io]
+kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "6966c144e8e741c150e732d8b4f9a40ca98c2498" }
+kinetio-http = { git = "https://github.com/gsoultan/kinetio-http", rev = "20cbdb01ae4cdd6fb53eb7b982ab711ee838a41e" }
 
 [workspace.lints.rust]
 missing_docs = "deny"

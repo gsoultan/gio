@@ -44,6 +44,10 @@ type Options struct {
 	// ScrubInterval is how often this node verifies its shards' checksums.
 	// Defaults to 24 hours; negative disables scrubbing.
 	ScrubInterval time.Duration
+	// ShardStore is the URL of a gio-node process that keeps this node's
+	// shards under DataDir/cluster instead of this process, such as
+	// http://127.0.0.1:9600. It also scrubs them.
+	ShardStore string
 	// GCGrace is how old an unreferenced shard must be before it is
 	// deleted. Defaults to one hour.
 	GCGrace time.Duration
@@ -60,13 +64,15 @@ type Node struct {
 	spec   NodeSpec
 	opts   Options
 	store  *meta.Bolt
-	shards *ShardStore
-	raft   *raft.Raft
-	logs   *logStore
-	trans  *raft.NetworkTransport
-	client *http.Client
-	log    *slog.Logger
-	api    http.Handler
+	shards *ShardStore // nil if shardURL is set
+	// shardURL is where another process serves this node's shards, or "".
+	shardURL string
+	raft     *raft.Raft
+	logs     *logStore
+	trans    *raft.NetworkTransport
+	client   *http.Client
+	log      *slog.Logger
+	api      http.Handler
 
 	// Engine stores object bytes across the cluster.
 	Engine *erasure.Engine
@@ -138,10 +144,22 @@ func Start(o Options) (*Node, error) {
 		n.spec = *o.Spec
 	}
 	var err error
-	if n.shards, err = OpenShardStore(filepath.Join(o.DataDir, "cluster")); err != nil {
-		return nil, err
+	if o.ShardStore != "" {
+		if n.shardURL, err = parseShardURL(o.ShardStore); err != nil {
+			return nil, err
+		}
+		// Every shard goes through this client then, often twice.
+		t := n.client.Transport.(*http.Transport)
+		t.ReadBufferSize, t.WriteBufferSize = 64<<10, 64<<10
+		if err := n.checkShardStore(); err != nil {
+			return nil, err
+		}
+	} else {
+		if n.shards, err = OpenShardStore(filepath.Join(o.DataDir, "cluster")); err != nil {
+			return nil, err
+		}
+		n.shards.NoSync = o.NoSync
 	}
-	n.shards.NoSync = o.NoSync
 	raftDir := filepath.Join(o.DataDir, "raft")
 	if err := os.MkdirAll(raftDir, 0o755); err != nil {
 		return nil, err

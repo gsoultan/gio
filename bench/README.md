@@ -48,3 +48,40 @@ are in `go-baseline.jsonl`.
 | engine | 13 MiB |
 | single | 13 MiB |
 | cluster-4+2 | 94 MiB |
+
+## Shard store in Rust
+
+Measured on 2026-12-28 on such a machine.
+
+`scripts/bench-shards.sh` sends the same requests to a Go node and to
+`gio-node`, each on two cores, from the other two. The shards are in memory, so
+that the disk does not hide what the servers cost. Writes and small reads have
+64 requests at once, those of 1 MiB have 16.
+
+| Request | Go requests/s | Rust requests/s | Rust/Go | Go p99 ms | Rust p99 ms |
+|---|---:|---:|---:|---:|---:|
+| read 4 KiB | 51,338 | 220,752 | 4.3x | 5.0 | 0.5 |
+| write 4 KiB | 23,280 | 90,180 | 3.9x | 12.1 | 1.4 |
+| read 64 KiB of 1 MiB | 45,894 | 82,656 | 1.8x | 5.9 | 1.2 |
+| read 1 MiB | 7,474 | 8,085 | 1.1x | 8.6 | 5.9 |
+| write 1 MiB | 2,654 | 3,026 | 1.1x | 18.3 | 8.6 |
+
+At rest `gio-node` takes 4 MiB and the Go node 17 MiB; at most they took 24
+and 25 MiB.
+
+`SETUPS="cluster cluster-rust" DURATION=3s scripts/bench.sh` compares whole
+clusters, with and without `gio-node` under every node:
+
+| S3 request | Size | Go MiB/s | with Rust MiB/s | Go p99 ms | with Rust p99 ms | Go memory MiB | with Rust memory MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| PUT | 4 KiB | 1.23 | 1.43 | 114 | 99 | 178 | 250 |
+| GET | 4 KiB | 26.5 | 27.9 | 12.9 | 11.7 | 190 | 257 |
+| PUT | 1 MiB | 173 | 205 | 237 | 208 | 289 | 382 |
+| GET | 1 MiB | 1,266 | 1,080 | 50.9 | 55.5 | 225 | 371 |
+| PUT | 64 MiB | 457 | 447 | 1,372 | 1,387 | 243 | 400 |
+| GET | 64 MiB | 1,879 | 1,625 | 340 | 387 | 256 | 425 |
+
+The cluster does not gain from it yet. Every shard now takes one more hop
+between the Go node and `gio-node`, which costs reads what the faster store
+saves and more, and twelve processes take more memory than six. The hop goes
+away when erasure coding moves to Rust too.

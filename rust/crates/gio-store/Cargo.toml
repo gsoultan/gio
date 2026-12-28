@@ -1,0 +1,21 @@
+[package]
+name = "gio-store"
+description = "One node's shard files on its local disk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+gio-format.workspace = true
+gio-obs.workspace = true
+gio-types.workspace = true
+kinetio.workspace = true
+
+[dev-dependencies]
+gio-crypto.workspace = true
+gio-test.workspace = true
+
+[lints]
+workspace = true

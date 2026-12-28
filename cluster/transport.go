@@ -20,9 +20,13 @@ func shardPath(id engine.BlobID, idx int) string {
 	return "/_gio/v1/shard/" + id.String() + "/" + strconv.Itoa(idx)
 }
 
-// do sends a signed internal request to a node.
+// do sends a signed internal request to a node. This node's own shards may be
+// in another process.
 func (n *Node) do(ctx context.Context, node, method, path string, body io.Reader, hdr http.Header) (*http.Response, error) {
 	base := n.nodeURL(node)
+	if node == n.self && n.shardURL != "" {
+		base = n.shardURL
+	}
 	if base == "" {
 		return nil, fmt.Errorf("cluster: unknown node %q", node)
 	}
@@ -48,7 +52,7 @@ func statusError(resp *http.Response) error {
 
 // PutShard implements erasure.Transport.
 func (n *Node) PutShard(ctx context.Context, node string, id engine.BlobID, idx int, r io.Reader) error {
-	if node == n.self {
+	if node == n.self && n.shards != nil {
 		return n.shards.Put(id, idx, r)
 	}
 	resp, err := n.do(ctx, node, http.MethodPut, shardPath(id, idx), io.NopCloser(r), nil)
@@ -71,7 +75,7 @@ func (s sectionCloser) Close() error { return s.f.Close() }
 
 // GetShard implements erasure.Transport.
 func (n *Node) GetShard(ctx context.Context, node string, id engine.BlobID, idx, off, length int64) (io.ReadCloser, error) {
-	if node == n.self {
+	if node == n.self && n.shards != nil {
 		f, err := n.shards.Open(id, int(idx))
 		if err != nil {
 			return nil, err
@@ -100,7 +104,7 @@ func (n *Node) GetShard(ctx context.Context, node string, id engine.BlobID, idx,
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
 		return nil, statusError(resp)
 	}
-	if resp.ContentLength > 0 {
+	if node != n.self && resp.ContentLength > 0 {
 		n.metrics.shardBytesIn.Add(resp.ContentLength)
 	}
 	return resp.Body, nil
@@ -121,7 +125,7 @@ func rangeBounds(size, off, length int64) (int64, int64) {
 
 // Shards implements erasure.Transport.
 func (n *Node) Shards(ctx context.Context, node string, id engine.BlobID) ([]int, error) {
-	if node == n.self {
+	if node == n.self && n.shards != nil {
 		return n.shards.Indexes(id), nil
 	}
 	resp, err := n.do(ctx, node, http.MethodGet, shardPath(id, -1), nil, nil)
@@ -138,7 +142,7 @@ func (n *Node) Shards(ctx context.Context, node string, id engine.BlobID) ([]int
 
 // DeleteShard implements erasure.Transport.
 func (n *Node) DeleteShard(ctx context.Context, node string, id engine.BlobID, idx int) error {
-	if node == n.self {
+	if node == n.self && n.shards != nil {
 		return n.shards.Delete(id, idx)
 	}
 	resp, err := n.do(ctx, node, http.MethodDelete, shardPath(id, idx), nil, nil)
@@ -154,7 +158,7 @@ func (n *Node) DeleteShard(ctx context.Context, node string, id engine.BlobID, i
 
 // listShards streams a node's shard listing.
 func (n *Node) listShards(ctx context.Context, node string, fn func(ShardEntry) error) error {
-	if node == n.self {
+	if node == n.self && n.shards != nil {
 		return n.shards.Walk(fn)
 	}
 	resp, err := n.do(ctx, node, http.MethodGet, "/_gio/v1/shards", nil, nil)

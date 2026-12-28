@@ -102,6 +102,7 @@ func runServer(args []string) error {
 	raftBind := fs.String("raft-bind", "", "address the Raft transport listens on; defaults to the node's raft address")
 	healEvery := fs.Duration("heal-interval", time.Hour, "how often the cluster leader checks and repairs every object's shards")
 	scrubEvery := fs.Duration("scrub-interval", 24*time.Hour, "how often each node verifies its shards' checksums; 0 disables")
+	shardStore := fs.String("shard-store", "", "URL of the gio-node process that keeps this cluster node's shards, such as http://127.0.0.1:9600; default keeps them in this process")
 	engineAddr := fs.String("engine", "", "blob engine in another process: http://host:port or unix:/path/to/socket; default stores blobs under the data directory")
 	engineSecret := fs.String("engine-secret-file", os.Getenv("GIO_ENGINE_SECRET_FILE"), "file with the secret shared with the blob engine (env GIO_ENGINE_SECRET_FILE)")
 	verbose := fs.Bool("v", false, "log every request")
@@ -127,6 +128,9 @@ func runServer(args []string) error {
 		if *masterKeyFile == "" {
 			return errors.New("cluster mode needs --master-key-file (or GIO_MASTER_KEY_FILE), the same key on every node")
 		}
+	}
+	if *shardStore != "" && *clusterFile == "" {
+		return errors.New("--shard-store is for a cluster node; a single node takes --engine")
 	}
 	creds, generated, err := loadCredentials(*dataDir, *accessKey, *secretKey)
 	if err != nil {
@@ -167,7 +171,7 @@ func runServer(args []string) error {
 		}
 		node, err = cluster.Start(cluster.Options{
 			Config: cfg, Self: *nodeID, Spec: spec, DataDir: *dataDir, RaftBind: *raftBind, Store: store,
-			Logger: logger, HealInterval: *healEvery, ScrubInterval: scrub,
+			Logger: logger, HealInterval: *healEvery, ScrubInterval: scrub, ShardStore: *shardStore,
 		})
 		if err != nil {
 			return err

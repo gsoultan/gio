@@ -264,7 +264,7 @@ func needsHeal(id engine.BlobID, b *blobState, active []string, down map[string]
 
 func (n *Node) scrubLoop() {
 	defer n.wg.Done()
-	if n.opts.ScrubInterval < 0 {
+	if n.opts.ScrubInterval < 0 || n.shards == nil {
 		return
 	}
 	t := time.NewTicker(n.opts.ScrubInterval)
