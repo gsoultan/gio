@@ -9,6 +9,7 @@ use gio_format::temporary_name;
 use gio_types::{BlobId, Error};
 use kinetio::fs::{self, File};
 
+use crate::ahead::Ahead;
 use crate::paths::{Paths, Place};
 use crate::{Options, Shard, empty, take};
 
@@ -79,6 +80,7 @@ pub struct FileUpload {
     file: File,
     temporary: Place,
     size: u64,
+    ahead: Ahead,
     renamed: bool,
 }
 
@@ -99,7 +101,15 @@ impl Files {
         let name = temporary_name(blob, shared.uploads.fetch_add(1, Relaxed));
         let temporary = paths.place(&[&shared.root, "tmp".as_ref(), name.as_ref()]);
         let file = File::create(&temporary).await?;
-        Ok(FileUpload { files: self.clone(), blob, file, temporary, size: 0, renamed: false })
+        Ok(FileUpload {
+            files: self.clone(),
+            blob,
+            file,
+            temporary,
+            size: 0,
+            ahead: Ahead::default(),
+            renamed: false,
+        })
     }
 
     /// Opens `blob`.
@@ -194,6 +204,9 @@ impl FileUpload {
         *piece = back;
         result?;
         self.size = self.size.saturating_add(piece.len() as u64);
+        if self.files.0.shared.sync {
+            self.ahead.grown(&self.file, self.size).await;
+        }
         Ok(())
     }
 

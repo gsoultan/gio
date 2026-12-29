@@ -6,6 +6,7 @@ use gio_types::{BlobId, Error};
 use kinetio::fs::{self, File};
 
 use crate::Store;
+use crate::ahead::Ahead;
 use crate::paths::Place;
 
 /// From this length on, a file's space is set aside before it is written.
@@ -20,6 +21,7 @@ pub struct Upload {
     file: File,
     temporary: Place,
     tail: Tail,
+    ahead: Ahead,
     renamed: bool,
 }
 
@@ -34,8 +36,16 @@ impl Store {
         let number = self.0.shared.uploads.fetch_add(1, Relaxed);
         let temporary = self.0.temporary(blob, number);
         let file = File::create(&temporary).await?;
-        let upload =
-            Upload { store: self.clone(), blob, index, file, temporary, tail: Tail::new(), renamed: false };
+        let upload = Upload {
+            store: self.clone(),
+            blob,
+            index,
+            file,
+            temporary,
+            tail: Tail::new(),
+            ahead: Ahead::default(),
+            renamed: false,
+        };
         if let Some(length) = length.filter(|length| *length >= ALLOCATE) {
             match upload.file.allocate(0, length).await {
                 Err(err) if err.kind() == ErrorKind::StorageFull => return Err(err.into()),
@@ -58,7 +68,11 @@ impl Upload {
         self.tail.push(piece);
         let (result, back) = self.file.write_all_at(std::mem::take(piece), at).await;
         *piece = back;
-        Ok(result?)
+        result?;
+        if self.store.0.shared.sync {
+            self.ahead.grown(&self.file, self.tail.file_size()).await;
+        }
+        Ok(())
     }
 
     /// Checks that the file is complete and puts it in its place, over an
