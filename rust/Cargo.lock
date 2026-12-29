@@ -35,6 +35,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gio-gf"
+version = "0.1.0"
+dependencies = [
+ "gio-crypto",
+ "gio-format",
+ "gio-test",
+]
+
+[[package]]
 name = "gio-no-panic"
 version = "0.1.0"
 dependencies = [

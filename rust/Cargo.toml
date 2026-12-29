@@ -17,6 +17,7 @@ bytesum = "0.1.0"
 gio-codec = { path = "crates/gio-codec" }
 gio-crypto = { path = "crates/gio-crypto" }
 gio-format = { path = "crates/gio-format" }
+gio-gf = { path = "crates/gio-gf" }
 gio-obs = { path = "crates/gio-obs" }
 gio-store = { path = "crates/gio-store" }
 gio-test = { path = "crates/gio-test" }
