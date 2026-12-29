@@ -70,7 +70,6 @@ impl<S: Source> Input<'_, S> {
             let some = rest.get(..room).unwrap_or(rest);
             grow(shard, some.len(), part);
             shard.extend_from_slice(some);
-            self.md5.update(some);
             filled = filled.saturating_add(some.len());
             self.used = self.used.saturating_add(some.len());
             self.size = self.size.saturating_add(some.len() as u64);
@@ -247,6 +246,7 @@ impl<T: Transport> Engine<T> {
                 }
                 len = input.fill(len, options.block, part, filling).await?;
             }
+            core.hasher.update(&mut input.md5, filling, CRC).await;
             let last = input.ended;
             if first {
                 let split = usize::from(layout.data.get());

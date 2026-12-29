@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gio_crypto::HmacKey;
+use gio_erasure::Hasher;
 use gio_format::route::{self, Route};
 use gio_format::{ShardName, auth};
 use gio_obs::log::Logger;
@@ -45,6 +46,8 @@ pub(crate) struct Core {
     pub(crate) key: Rc<HmacKey>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) log: Logger,
+    /// Used for blobs that are kept as files.
+    pub(crate) hasher: Hasher,
     pub(crate) buffers: RefCell<Vec<Vec<u8>>>,
 }
 

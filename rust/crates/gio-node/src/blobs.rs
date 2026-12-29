@@ -201,7 +201,7 @@ impl Core {
                     upload.commit().await?;
                     return Ok(BlobInfo { size, md5: md5.finish() });
                 }
-                md5.update(&buf);
+                self.hasher.update(&mut md5, std::slice::from_mut(&mut buf), 0).await;
                 size = size.saturating_add(read as u64);
                 upload.write(&mut buf).await?;
             }

@@ -7,7 +7,7 @@ use kinetio::sync::{Semaphore, SemaphorePermit};
 
 use crate::buffers::{Buffers, Lent, Pool};
 use crate::each::each;
-use crate::{Cluster, Layout, Transport, rank};
+use crate::{Cluster, Hasher, Layout, Transport, rank};
 
 /// Buffers a core keeps at least.
 const MIN_KEEP: usize = 16;
@@ -42,6 +42,7 @@ pub(crate) struct Core<T: Transport> {
     cluster: RefCell<Rc<Cluster<T::Node>>>,
     /// A coder for each layout that was needed so far.
     coders: RefCell<Vec<Rc<Coder>>>,
+    pub(crate) hasher: Hasher,
     pool: Rc<Pool<T>>,
     writes: Semaphore,
     reads: Semaphore,
@@ -64,6 +65,7 @@ impl<T: Transport> Engine<T> {
             options,
             cluster: RefCell::new(Rc::new(cluster)),
             coders: RefCell::default(),
+            hasher: Hasher::default(),
             // More than that are in use only while many small blobs are.
             pool: Pool::new(options.writes.saturating_add(options.reads).max(MIN_KEEP)),
             writes: Semaphore::new(options.writes.max(1)),

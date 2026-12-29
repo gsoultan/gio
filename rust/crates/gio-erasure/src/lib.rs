@@ -21,11 +21,13 @@ mod buffers;
 mod each;
 mod engine;
 mod get;
+mod hasher;
 mod layout;
 mod put;
 mod transport;
 
 pub use engine::{Engine, Options};
 pub use get::Blob;
+pub use hasher::Hasher;
 pub use layout::{Layout, rank};
 pub use transport::{Cluster, Member, Sink, Source, Transport};
