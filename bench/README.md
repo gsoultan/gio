@@ -2,8 +2,7 @@
 
 `scripts/bench.sh` measures gio on one machine: throughput, latency, memory
 and processor time, at 4 KiB, 1 MiB and 64 MiB. `cmd/gio-bench`, the driver,
-speaks plain S3, so it can measure MinIO the same way. The Rust engine is
-compared with the Go numbers below, on the same machine.
+speaks plain S3, so it measures MinIO the same way.
 
 ## Go baseline
 
@@ -49,6 +48,95 @@ are in `go-baseline.jsonl`.
 | single | 13 MiB |
 | cluster-4+2 | 94 MiB |
 
+## Rust engine, Go and MinIO
+
+Measured on 2026-12-29 on the same kind of machine, one setup after the other:
+three rounds for the clusters and two for the rest. The tables have the medians,
+and `rust-engine.jsonl` every result.
+
+    SETUPS="cluster cluster-rust minio" MINIO=path/to/minio scripts/bench.sh
+    SETUPS="engine engine-rust single single-rust" scripts/bench.sh
+
+### Clusters
+
+Six nodes with 4 data and 2 parity shards, on one disk and 4 cores. "With Rust"
+is gio with `gio-node` under every node. MinIO is the commit `7aac2a2c5b7c` of
+2026-02-12, built with Go, with `EC:2` and otherwise its defaults.
+
+Throughput in MiB/s:
+
+| Operation | Size | Go | with Rust | MinIO |
+|---|---|---:|---:|---:|
+| PUT | 4 KiB | 1.35 | 1.69 | 1.31 |
+| GET | 4 KiB | 29.9 | 51.3 | 10.4 |
+| PUT | 1 MiB | 186 | 250 | 246 |
+| GET | 1 MiB | 1,379 | 2,397 | 1,095 |
+| PUT | 64 MiB | 472 | 809 | 909 |
+| GET | 64 MiB | 2,058 | 3,024 | 3,137 |
+
+Processor time in seconds per GiB:
+
+| Operation | Size | Go | with Rust | MinIO |
+|---|---|---:|---:|---:|
+| PUT | 4 KiB | 2,087 | 1,485 | 1,959 |
+| GET | 4 KiB | 97.2 | 54.0 | 352 |
+| PUT | 1 MiB | 15.3 | 10.4 | 12.0 |
+| GET | 1 MiB | 2.14 | 1.35 | 3.29 |
+| PUT | 64 MiB | 5.28 | 4.02 | 3.35 |
+| GET | 64 MiB | 1.34 | 0.98 | 0.98 |
+
+99th percentile of the latency in ms:
+
+| Operation | Size | Go | with Rust | MinIO |
+|---|---|---:|---:|---:|
+| PUT | 4 KiB | 104 | 82.2 | 357 |
+| GET | 4 KiB | 11.0 | 6.73 | 26.2 |
+| PUT | 1 MiB | 209 | 146 | 196 |
+| GET | 1 MiB | 47.7 | 26.3 | 55.1 |
+| PUT | 64 MiB | 1,323 | 884 | 757 |
+| GET | 64 MiB | 318 | 200 | 267 |
+
+| Memory, MiB | Go | with Rust | MinIO |
+|---|---:|---:|---:|
+| idle | 109 | 144 | 677 |
+| peak | 275 | 354 | 2,579 |
+
+- Against Go, the Rust engine is faster in every row, 1.25 to 1.75 times, and
+  takes 24 to 44% less processor time.
+- Against MinIO it is ahead for small and 1 MiB objects, by a little for PUT of
+  1 MiB, and takes a fifth of the memory when idle and a seventh at most. At
+  64 MiB, GET is as fast, and **PUT is about 11% slower** and takes 20% more
+  processor time. Most of what is left there are the copy from the Go process to
+  `gio-node`, which goes away when the S3 gateway moves to Rust too, and MD5.
+- **A cluster takes more memory with the Rust engine than without**, because
+  every node is two processes. Of a busy node's 107 MiB, `gio-node` had 66.
+
+### One node
+
+Throughput in MiB/s. "Engine" is the blob API alone, "server" the S3 API:
+
+| Operation | Size | engine, Go | engine, Rust | server, Go | server with Rust |
+|---|---|---:|---:|---:|---:|
+| PUT | 4 KiB | 20.5 | 17.5 | 8.60 | 7.62 |
+| GET | 4 KiB | 178 | 339 | 51.9 | 54.0 |
+| PUT | 1 MiB | 862 | 1,131 | 733 | 785 |
+| GET | 1 MiB | 5,748 | 10,129 | 4,292 | 3,219 |
+| PUT | 64 MiB | 1,116 | 1,285 | 972 | 1,138 |
+| GET | 64 MiB | 7,912 | 8,200 | 6,870 | 4,145 |
+
+| Memory, MiB | engine, Go | engine, Rust | server, Go | server with Rust |
+|---|---:|---:|---:|---:|
+| idle | 15.3 | 5.49 | 15.9 | 20.7 |
+| peak | 25.1 | 19.2 | 36.6 | 71.4 |
+
+- The engine alone is faster in Rust and takes less memory, but for PUT of
+  4 KiB, where its two rounds were far apart (14.9 and 20.1 MiB/s) and it took
+  more processor time.
+- **A single server reads large objects more slowly with the Rust engine**, and
+  takes twice the memory. The Go server reads files itself, and here the bytes
+  go through one more process. Until the gateway is in Rust too, a single server
+  has nothing to gain from it but faster large uploads.
+
 ## Shard store in Rust
 
 Measured on 2026-12-28 on such a machine.
@@ -69,19 +157,6 @@ that the disk does not hide what the servers cost. Writes and small reads have
 At rest `gio-node` takes 4 MiB and the Go node 17 MiB; at most they took 24
 and 25 MiB.
 
-`SETUPS="cluster cluster-rust" DURATION=3s scripts/bench.sh` compares whole
-clusters, with and without `gio-node` under every node:
-
-| S3 request | Size | Go MiB/s | with Rust MiB/s | Go p99 ms | with Rust p99 ms | Go memory MiB | with Rust memory MiB |
-|---|---|---:|---:|---:|---:|---:|---:|
-| PUT | 4 KiB | 1.23 | 1.43 | 114 | 99 | 178 | 250 |
-| GET | 4 KiB | 26.5 | 27.9 | 12.9 | 11.7 | 190 | 257 |
-| PUT | 1 MiB | 173 | 205 | 237 | 208 | 289 | 382 |
-| GET | 1 MiB | 1,266 | 1,080 | 50.9 | 55.5 | 225 | 371 |
-| PUT | 64 MiB | 457 | 447 | 1,372 | 1,387 | 243 | 400 |
-| GET | 64 MiB | 1,879 | 1,625 | 340 | 387 | 256 | 425 |
-
-The cluster does not gain from it yet. Every shard now takes one more hop
-between the Go node and `gio-node`, which costs reads what the faster store
-saves and more, and twelve processes take more memory than six. The hop goes
-away when erasure coding moves to Rust too.
+Whole clusters did not gain from the shard store alone, because every shard took
+one more hop between the Go node and `gio-node`. With erasure coding in
+`gio-node` too, they do; see above.
