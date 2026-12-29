@@ -280,12 +280,15 @@ func TestShardStoreMistakes(t *testing.T) {
 	if w.Code != http.StatusBadGateway {
 		t.Errorf("status %d, want 502", w.Code)
 	}
-	for _, bad := range []string{"", "127.0.0.1:9600", "https://h:1", "http://", "http://h:1/x", "http://u@h:1", "http://h:1?q"} {
-		if got, err := parseShardURL(bad); err == nil {
+	for _, bad := range []string{"", "127.0.0.1:9600", "https://h:1", "http://", "http://h:1/x", "http://u@h:1", "http://h:1?q", "unix:"} {
+		if got, _, err := parseShardURL(bad); err == nil {
 			t.Errorf("%q was taken as %q", bad, got)
 		}
 	}
-	if got, err := parseShardURL("http://127.0.0.1:9600/"); err != nil || got != "http://127.0.0.1:9600" {
-		t.Errorf("%q, %v", got, err)
+	if got, socket, err := parseShardURL("http://127.0.0.1:9600/"); err != nil || got != "http://127.0.0.1:9600" || socket != "" {
+		t.Errorf("%q, %q, %v", got, socket, err)
+	}
+	if _, socket, err := parseShardURL("unix:/run/gio-node.sock"); err != nil || socket != "/run/gio-node.sock" {
+		t.Errorf("%q, %v", socket, err)
 	}
 }

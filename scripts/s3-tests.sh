@@ -15,7 +15,7 @@ PORT="${PORT:-9124}"
 MIN_PASSED="${MIN_PASSED:-425}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 work="${WORK:-$(mktemp -d)}"
-report="$root/s3-tests-report.txt"
+report="${REPORT:-$root/s3-tests-report.txt}"
 
 go build -o "$work/gio" "$root/cmd/gio"
 
@@ -91,8 +91,15 @@ EOF
 rm -rf "$work/data"
 pids=()
 trap 'kill "${pids[@]}" 2>/dev/null || true' EXIT
-# ENGINE=remote stores the blobs in a second process, over the blob API.
+# ENGINE=remote stores the blobs in a second process, over the blob API. With
+# ENGINE=rust that is gio-node, and ENGINE=cluster runs three nodes with a
+# gio-node each; the tests then talk to the first. ENGINE=go-cluster is the same
+# without gio-node, to compare with.
 engine_flags=()
+gio_node="$root/rust/target/release/gio-node"
+if [ "${ENGINE:-}" = rust ] || [ "${ENGINE:-}" = cluster ]; then
+  (cd "$root/rust" && cargo build --release --locked --quiet -p gio-node)
+fi
 if [ "${ENGINE:-}" = remote ]; then
   head -c 32 /dev/urandom | base64 > "$work/engine.secret"
   "$work/gio" engine --data "$work/data/engine" --addr "unix:$work/engine.sock" \
@@ -100,11 +107,49 @@ if [ "${ENGINE:-}" = remote ]; then
   pids+=("$!")
   engine_flags=(--engine "unix:$work/engine.sock" --engine-secret-file "$work/engine.secret")
 fi
-GIO_ACCESS_KEY=s3testmain00000 GIO_SECRET_KEY=s3testmainsecret0000000000000000 \
-  "$work/gio" server --data "$work/data" --addr "127.0.0.1:$PORT" --users "$work/users.json" --console-addr "" --insecure-ssec \
-  "${engine_flags[@]}" > "$work/gio.log" 2>&1 &
-pids+=("$!")
-sleep 1
+if [ "${ENGINE:-}" = rust ]; then
+  head -c 32 /dev/urandom | base64 > "$work/engine.secret"
+  "$gio_node" --blobs "$work/data/engine" --addr "unix:$work/engine.sock" \
+    --secret-file "$work/engine.secret" > "$work/engine.log" 2>&1 &
+  pids+=("$!")
+  engine_flags=(--engine "unix:$work/engine.sock" --engine-secret-file "$work/engine.secret")
+fi
+server() { # data directory, port, more flags
+  local data=$1 port=$2
+  shift 2
+  GIO_ACCESS_KEY=s3testmain00000 GIO_SECRET_KEY=s3testmainsecret0000000000000000 \
+    "$work/gio" server --data "$data" --addr "127.0.0.1:$port" --users "$work/users.json" --console-addr "" \
+    --insecure-ssec "$@" > "$work/gio-$port.log" 2>&1 &
+  pids+=("$!")
+}
+if [ "${ENGINE:-}" = cluster ] || [ "${ENGINE:-}" = go-cluster ]; then
+  head -c 32 /dev/urandom | base64 > "$work/master.key"
+  nodes=""
+  for i in 0 1 2; do
+    shards=""
+    if [ "$ENGINE" = cluster ]; then shards=", \"shards\": \"http://127.0.0.1:$((PORT + 20 + i))\""; fi
+    nodes="$nodes${nodes:+, }{\"id\": \"n$i\", \"raft\": \"127.0.0.1:$((PORT + 10 + i))\",
+      \"url\": \"http://127.0.0.1:$((PORT + i))\"$shards}"
+  done
+  echo "{\"secret\": \"$(head -c 32 /dev/urandom | base64)\", \"data\": 2, \"parity\": 1, \"nodes\": [$nodes]}" \
+    > "$work/cluster.json"
+  for i in 0 1 2; do
+    if [ "$ENGINE" = cluster ]; then
+      "$gio_node" --data "$work/data/n$i/cluster" --addr "127.0.0.1:$((PORT + 20 + i)),unix:$work/n$i.sock" \
+        --cluster "$work/cluster.json" > "$work/node-$i.log" 2>&1 &
+      pids+=("$!")
+      engine_flags=(--shard-store "unix:$work/n$i.sock")
+    fi
+    server "$work/data/n$i" $((PORT + i)) --cluster "$work/cluster.json" --node-id "n$i" \
+      --master-key-file "$work/master.key" "${engine_flags[@]}"
+  done
+else
+  server "$work/data" "$PORT" "${engine_flags[@]}"
+fi
+# A cluster answers 503 until it has a leader.
+for _ in $(seq 100); do
+  case "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/")" in 000|503) sleep 0.1 ;; *) break ;; esac
+done
 
 # SSE-KMS tests name two keys; create them in gio's built-in KMS.
 "$work/venv/bin/python" -I - "http://127.0.0.1:$PORT" <<'EOF'

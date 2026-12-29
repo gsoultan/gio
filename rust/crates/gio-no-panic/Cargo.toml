@@ -11,6 +11,7 @@ publish.workspace = true
 gio-codec.workspace = true
 gio-crypto.workspace = true
 gio-format.workspace = true
+gio-gf.workspace = true
 gio-obs.workspace = true
 gio-types.workspace = true
 

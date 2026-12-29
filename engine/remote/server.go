@@ -17,6 +17,10 @@ import (
 // Prefix is the path every blob lives under.
 const Prefix = "/_gio/v1/blob/"
 
+// MembersPrefix is the path of a cluster's list of nodes. The SHA-256 of the
+// list follows.
+const MembersPrefix = "/_gio/v1/cluster/"
+
 // Response headers of the blob API.
 const (
 	sizeHeader  = "X-Gio-Blob-Size"
@@ -25,7 +29,10 @@ const (
 )
 
 // Values of X-Gio-Error.
-const errNotFound = "blob-not-found"
+const (
+	errNotFound       = "blob-not-found"
+	errMembersUnknown = "members-unknown"
+)
 
 // Handler serves an engine over the blob API.
 type Handler struct {

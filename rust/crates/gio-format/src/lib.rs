@@ -9,6 +9,7 @@
 
 pub mod auth;
 mod footer;
+mod indexes;
 mod name;
 pub mod range;
 pub mod route;
@@ -16,6 +17,7 @@ mod text;
 mod verify;
 
 pub use footer::{CRC, FOOTER, Footer, Tail};
+pub use indexes::Indexes;
 pub use name::{Entry, MAX_LINE, MAX_TOTAL, ShardName, temporary_name};
 pub use text::Text;
 pub use verify::Verifier;

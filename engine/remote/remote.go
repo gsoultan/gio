@@ -5,7 +5,9 @@
 package remote
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -14,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gsoultan/gio/engine"
@@ -67,6 +70,31 @@ func New(addr, secret string) (*Client, error) {
 	return c, nil
 }
 
+// ErrMembersUnknown means that a cluster's engine has not been told yet which
+// nodes there are; see [Client.SetMembers].
+var ErrMembersUnknown = errors.New("remote engine: the nodes of the cluster are not known to it")
+
+// SetMembers tells a cluster's engine which nodes there are. Every call after
+// this one uses them.
+func (c *Client) SetMembers(ctx context.Context, list []byte) error {
+	// The path is signed, and so is the body with its hash there.
+	path := fmt.Sprintf("%s%x", MembersPrefix, sha256.Sum256(list))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.base+path, bytes.NewReader(list))
+	if err != nil {
+		return err
+	}
+	nodeauth.SignRequest(c.secret, req)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		return responseError(resp)
+	}
+	resp.Body.Close()
+	return nil
+}
+
 func (c *Client) do(ctx context.Context, method string, id engine.BlobID, body io.Reader, rng string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.base+Prefix+id.String(), body)
 	if err != nil {
@@ -83,8 +111,11 @@ func (c *Client) do(ctx context.Context, method string, id engine.BlobID, body i
 func responseError(resp *http.Response) error {
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound && resp.Header.Get(errorHeader) == errNotFound {
+	switch code := resp.Header.Get(errorHeader); {
+	case resp.StatusCode == http.StatusNotFound && code == errNotFound:
 		return engine.ErrNotFound
+	case resp.StatusCode == http.StatusServiceUnavailable && code == errMembersUnknown:
+		return ErrMembersUnknown
 	}
 	return fmt.Errorf("remote engine: %s: %s", resp.Status, strings.TrimSpace(string(msg)))
 }
@@ -101,14 +132,22 @@ func blobInfo(h http.Header) (engine.BlobInfo, error) {
 	return info, nil
 }
 
-// source counts what is read from r and keeps its error.
+// source is the body of a request: what r gives, until it is stopped. It counts
+// what is read and keeps r's error.
 type source struct {
-	r   io.Reader
-	n   int64
-	err error
+	mu      sync.Mutex
+	r       io.Reader
+	n       int64
+	err     error
+	stopped bool
 }
 
 func (s *source) Read(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return 0, io.ErrClosedPipe
+	}
 	n, err := s.r.Read(p)
 	s.n += int64(n)
 	if err != nil && err != io.EOF {
@@ -117,22 +156,51 @@ func (s *source) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// copyBuffers has the memory that bodies are sent through. The more goes in one
+// piece, the less often the kernel is asked.
+var copyBuffers = sync.Pool{New: func() any { return new([256 << 10]byte) }}
+
+// WriteTo implements io.WriterTo, for the transport to use instead of a smaller
+// buffer of its own.
+func (s *source) WriteTo(w io.Writer) (int64, error) {
+	buf := copyBuffers.Get().(*[256 << 10]byte)
+	defer copyBuffers.Put(buf)
+	var sent int64
+	for {
+		n, err := s.Read(buf[:])
+		if n > 0 {
+			m, werr := w.Write(buf[:n])
+			sent += int64(m)
+			if werr != nil {
+				return sent, werr
+			}
+		}
+		if err == io.EOF {
+			return sent, nil
+		}
+		if err != nil {
+			return sent, err
+		}
+	}
+}
+
+// Close implements io.Closer. The transport calls it at any time.
+func (s *source) Close() error { return nil }
+
+// stop has nothing more read from r, once a read in progress has ended.
+func (s *source) stop() {
+	s.mu.Lock()
+	s.stopped = true
+	s.mu.Unlock()
+}
+
 // Put implements engine.Engine.
 func (c *Client) Put(ctx context.Context, id engine.BlobID, r io.Reader) (engine.BlobInfo, error) {
 	src := &source{r: r}
-	// The transport may still be reading src when Do returns early, so
-	// src is only looked at once the pipe between them has been closed.
-	pr, pw := io.Pipe()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		buf := make([]byte, 64<<10)
-		_, err := io.CopyBuffer(pw, src, buf)
-		pw.CloseWithError(err)
-	}()
-	resp, err := c.do(ctx, http.MethodPut, id, pr, "")
-	pr.Close()
-	<-done
+	resp, err := c.do(ctx, http.MethodPut, id, src, "")
+	// The transport may still be reading src when Do returns early, and r is
+	// the caller's again after this.
+	src.stop()
 	if src.err != nil {
 		// The caller's own error matters more than what it did to the
 		// connection.

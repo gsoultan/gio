@@ -13,7 +13,8 @@ use gio_codec::{Reader, begin_record, read_record};
 use gio_crypto::{HmacKey, Md5, Sha256, equal};
 use gio_format::range::Range;
 use gio_format::route::Route;
-use gio_format::{Entry, ShardName, Tail, Verifier, auth, range, route};
+use gio_format::{Entry, Indexes, ShardName, Tail, Verifier, auth, range, route};
+use gio_gf::{Coder, Decoder};
 use gio_obs::log::{Level, Logger};
 use gio_obs::metrics::{Counter, Gauge, Histogram};
 use gio_types::{BlobId, BlobInfo, hex};
@@ -94,6 +95,26 @@ pub fn shard(bytes: &[u8], path: &str, header: Option<&str>) -> Option<(Entry, R
     let entry = Entry { name, size: footer.chunk_offset(footer.blocks())?, modified: 0 };
     let known = name.path().as_str().len().checked_add(entry.line().as_bytes().len())?;
     Some((entry, range::parse(header, known as u64)))
+}
+
+/// Finds out what a request for a blob is for, and asks other nodes for shards.
+pub fn blob(path: &str, header: Option<&str>, list: &[u8]) -> Option<(usize, u8)> {
+    let id = match route::parse(path) {
+        Route::Blob(id) | Route::Shards(id) => id,
+        _ => return None,
+    };
+    let Range::Part { start, .. } = range::parse_strict(header, 1 << 30)? else { return None };
+    let mut found = Indexes::parse(list)?;
+    found.insert(start as u8);
+    let last = found.iter().last()?;
+    Some((route::shard(id, Some(last)).as_str().len(), last))
+}
+
+/// Computes parity, and lost shards.
+pub fn code(coder: &Coder, decoder: &mut Decoder, shards: &mut [Vec<u8>], out: &mut [u8]) -> Option<()> {
+    coder.encode(shards, 4).ok()?;
+    decoder.prepare(coder, 1..=coder.data().get()).ok()?;
+    decoder.shard(0, shards.iter().skip(1).map(|shard| &shard[..]), out).ok()
 }
 
 /// Signs a request and checks the signature on another.

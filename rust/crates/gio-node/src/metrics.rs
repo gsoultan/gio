@@ -11,11 +11,29 @@ pub(crate) enum Op {
     Indexes,
     Delete,
     List,
+    PutBlob,
+    GetBlob,
+    StatBlob,
+    DeleteBlob,
+    Members,
     /// Refused before it was known.
     Other,
 }
 
-const OPS: [&str; 6] = ["put", "get", "indexes", "delete", "list", "other"];
+/// What each is counted as, and among what.
+const OPS: [(&str, &str); 11] = [
+    ("shard", "put"),
+    ("shard", "get"),
+    ("shard", "indexes"),
+    ("shard", "delete"),
+    ("shard", "list"),
+    ("blob", "put"),
+    ("blob", "get"),
+    ("blob", "stat"),
+    ("blob", "delete"),
+    ("shard", "members"),
+    ("shard", "other"),
+];
 const RESULTS: [&str; 3] = ["ok", "refused", "failed"];
 
 #[derive(Debug)]
@@ -30,26 +48,41 @@ pub(crate) struct Metrics {
     ops: [OpMetrics; OPS.len()],
     pub(crate) written: Arc<Counter>,
     pub(crate) read: Arc<Counter>,
+    pub(crate) blobs_written: Arc<Counter>,
+    pub(crate) blobs_read: Arc<Counter>,
 }
 
 impl Metrics {
     pub(crate) fn register(registry: &mut Registry) -> Self {
-        let ops = OPS.map(|op| OpMetrics {
-            results: RESULTS.map(|result| {
-                let labels = [("op", op), ("result", result)];
-                registry.counter("gio_shard_requests_total", "Requests for this node's shards.", &labels)
-            }),
-            time: registry.histogram(
-                "gio_shard_request_seconds",
-                "Time until a request for a shard was answered in full.",
-                &[("op", op)],
-            ),
+        let ops = OPS.map(|(kind, op)| {
+            let (requests, seconds, help) = match kind {
+                "blob" => ("gio_blob_requests_total", "gio_blob_request_seconds", "Requests for blobs."),
+                _ => (
+                    "gio_shard_requests_total",
+                    "gio_shard_request_seconds",
+                    "Requests for this node's shards.",
+                ),
+            };
+            OpMetrics {
+                results: RESULTS
+                    .map(|result| registry.counter(requests, help, &[("op", op), ("result", result)])),
+                time: registry.histogram(
+                    seconds,
+                    "Time until a request was answered in full.",
+                    &[("op", op)],
+                ),
+            }
         });
-        let mut bytes = |direction| {
-            let help = "Bytes of shards that requests moved.";
-            registry.counter("gio_shard_bytes_total", help, &[("direction", direction)])
-        };
-        Self { ops, written: bytes("written"), read: bytes("read") }
+        let mut bytes = |name, help, direction| registry.counter(name, help, &[("direction", direction)]);
+        let shards = ("gio_shard_bytes_total", "Bytes of shards that requests moved.");
+        let blobs = ("gio_blob_bytes_total", "Bytes of blobs that requests moved.");
+        Self {
+            ops,
+            written: bytes(shards.0, shards.1, "written"),
+            read: bytes(shards.0, shards.1, "read"),
+            blobs_written: bytes(blobs.0, blobs.1, "written"),
+            blobs_read: bytes(blobs.0, blobs.1, "read"),
+        }
     }
 
     /// Counts a request that ended with `status`. One without a status was cut

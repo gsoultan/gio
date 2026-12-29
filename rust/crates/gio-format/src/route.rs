@@ -1,8 +1,8 @@
 //! The paths of the internal API's shard routes.
 
-use gio_types::BlobId;
+use gio_types::{BlobId, hex};
 
-use crate::text::number;
+use crate::text::{Text, number};
 
 /// What a path of the internal API names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,15 +10,35 @@ pub enum Route {
     /// `/_gio/v1/shard/<blob>/<index>`
     Shard(BlobId, u8),
     /// `/_gio/v1/shard/<blob>`: all shards of a blob.
+    Shards(BlobId),
+    /// `/_gio/v1/blob/<blob>`: the blob itself.
     Blob(BlobId),
+    /// `/_gio/v1/cluster/<SHA-256>`: the list of the cluster's nodes. The path
+    /// has the hash of the body in it, so that a signature covers that too.
+    Cluster([u8; 32]),
     /// `/_gio/v1/shards`: the listing.
     List,
-    /// A shard's path with something that is not a blob id in it.
+    /// A path of a shard or a blob with something that is not a blob id in it.
     BadBlob,
     /// A shard's path with something that is not a shard index in it.
     BadIndex,
     /// None of these.
     Unknown,
+}
+
+const SHARD: &str = "/_gio/v1/shard/";
+
+/// The path of shard `index` of `blob`, or of all its shards.
+#[must_use]
+pub fn shard(blob: BlobId, index: Option<u8>) -> Text<51> {
+    let mut out = Text::new();
+    out.push(SHARD.as_bytes());
+    out.push(blob.hex().as_str().as_bytes());
+    if let Some(index) = index {
+        out.push(b"/");
+        out.push_number(index.into());
+    }
+    out
 }
 
 /// Reads a path, without its query.
@@ -27,7 +47,13 @@ pub fn parse(path: &str) -> Route {
     if path == "/_gio/v1/shards" {
         return Route::List;
     }
-    let Some(rest) = path.strip_prefix("/_gio/v1/shard/").map(str::as_bytes) else {
+    if let Some(blob) = path.strip_prefix("/_gio/v1/blob/") {
+        return BlobId::parse(blob.as_bytes()).map_or(Route::BadBlob, Route::Blob);
+    }
+    if let Some(digits) = path.strip_prefix("/_gio/v1/cluster/") {
+        return hex::decode(digits.as_bytes()).map_or(Route::Unknown, Route::Cluster);
+    }
+    let Some(rest) = path.strip_prefix(SHARD).map(str::as_bytes) else {
         return Route::Unknown;
     };
     let mut parts = rest.split(|c| *c == b'/');
@@ -37,7 +63,7 @@ pub fn parse(path: &str) -> Route {
     }
     let Some(blob) = blob.and_then(BlobId::parse) else { return Route::BadBlob };
     match index.map(|index| number(index).and_then(|n| u8::try_from(n).ok())) {
-        None => Route::Blob(blob),
+        None => Route::Shards(blob),
         Some(Some(index)) => Route::Shard(blob, index),
         Some(None) => Route::BadIndex,
     }
@@ -53,7 +79,13 @@ mod tests {
         let blob = BLOB.parse().unwrap();
         for (path, want) in [
             ("/_gio/v1/shards", Route::List),
-            (&format!("/_gio/v1/shard/{BLOB}"), Route::Blob(blob)),
+            (&format!("/_gio/v1/shard/{BLOB}"), Route::Shards(blob)),
+            (&format!("/_gio/v1/blob/{BLOB}"), Route::Blob(blob)),
+            (&format!("/_gio/v1/blob/{BLOB}/"), Route::BadBlob),
+            ("/_gio/v1/blob/", Route::BadBlob),
+            (&format!("/_gio/v1/cluster/{}", "0f".repeat(32)), Route::Cluster([15; 32])),
+            (&format!("/_gio/v1/cluster/{}", "0f".repeat(31)), Route::Unknown),
+            ("/_gio/v1/cluster/", Route::Unknown),
             (&format!("/_gio/v1/shard/{BLOB}/0"), Route::Shard(blob, 0)),
             (&format!("/_gio/v1/shard/{BLOB}/255"), Route::Shard(blob, 255)),
             (&format!("/_gio/v1/shard/{BLOB}/256"), Route::BadIndex),
@@ -70,5 +102,7 @@ mod tests {
         ] {
             assert_eq!(parse(path), want, "{path}");
         }
+        assert_eq!(shard(blob, Some(255)).as_str(), format!("/_gio/v1/shard/{BLOB}/255"));
+        assert_eq!(parse(shard(blob, None).as_str()), Route::Shards(blob));
     }
 }

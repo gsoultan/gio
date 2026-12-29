@@ -116,7 +116,7 @@ func (c *tcluster) start(id string, spec *cluster.NodeSpec) {
 		t.Fatal(err)
 	}
 	srv := &s3api.Server{
-		Engine: node.Engine, Meta: store, Logger: logger(), IsLeader: node.IsLeader, LayoutEpoch: node.LayoutEpoch,
+		Engine: node.Blobs, Meta: store, Logger: logger(), IsLeader: node.IsLeader, LayoutEpoch: node.LayoutEpoch,
 		Verifier:  &auth.Verifier{Creds: auth.Static{ak: {AccessKey: ak, SecretKey: sk, Owner: "root"}}},
 		MasterKey: bytes.Repeat([]byte{9}, 32),
 	}

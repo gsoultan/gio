@@ -1,0 +1,21 @@
+[package]
+name = "gio-erasure"
+description = "gio's erasure-coding engine: places, codes and reads the shards of blobs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+gio-crypto.workspace = true
+gio-format.workspace = true
+gio-gf.workspace = true
+gio-types.workspace = true
+kinetio.workspace = true
+
+[dev-dependencies]
+gio-test.workspace = true
+
+[lints]
+workspace = true

@@ -4,11 +4,11 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use gio_node::{Options, from_cluster_file, from_file, serve};
+use gio_node::{Addr, Data, Options, from_cluster_file, from_file, serve};
 use gio_obs::flags::{FlagError, Flags};
 use gio_obs::log::{Level, Logger};
 use kinetio_http::Shutdown;
@@ -31,15 +31,30 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let mut flags = Flags::new("gio-node");
-    flags.value("data", "", "directory of the shards: DIR/cluster for a Go node with --data DIR");
+    flags.value(
+        "data",
+        "",
+        "directory of a cluster node's shards: DIR/cluster for a Go node with --data DIR",
+    );
+    flags.value(
+        "blobs",
+        "",
+        "instead, directory of a single node's blobs: DIR/engine for a Go server with --data DIR",
+    );
     flags.value(
         "addr",
         "127.0.0.1:9600",
-        "address to listen on; only this machine's Go node needs to reach it",
+        "addresses to listen on, with commas between them: host:port or unix:/path/to/socket; \
+         only this machine's Go node needs to reach them",
     );
     flags.value("cluster", "", "cluster file with the secret that requests are signed with");
     flags.value("secret-file", "", "file with that secret, instead of --cluster");
     flags.value("cores", "0", "processor cores to use; 0 is all");
+    flags.value(
+        "memory",
+        "0",
+        "megabytes that blobs may take while they are stored and read; 0 is a quarter of the machine's",
+    );
     flags.value("scrub-interval", "24h", "how often every shard is read and checked; 0 is never");
     flags.value("scrub-rate", "128", "megabytes per second that checking may read; 0 is without limit");
     flags.value("metrics-addr", "", "address of the Prometheus page /metrics; none if empty");
@@ -47,8 +62,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     flags.switch("v", "log every request");
     let flags = flags.parse(std::env::args().skip(1))?;
 
-    if flags.text("data").is_empty() {
-        return Err("--data is required; --help lists the flags".into());
+    let data = match (flags.text("data"), flags.text("blobs")) {
+        ("", "") => return Err("--data or --blobs is required; --help lists the flags".into()),
+        (dir, "") => Data::Cluster(dir.into()),
+        ("", dir) => Data::Single(dir.into()),
+        _ => return Err("give --data or --blobs, not both".into()),
+    };
+    let mut addrs: Vec<Addr> = Vec::new();
+    for addr in flags.text("addr").split(',') {
+        addrs.push(addr.trim().parse().map_err(|err| format!("--addr {addr}: {err}"))?);
     }
     let (file, read): (&str, fn(&Path) -> _) = match (flags.text("cluster"), flags.text("secret-file")) {
         ("", "") => return Err("--cluster or --secret-file is required; --help lists the flags".into()),
@@ -60,13 +82,17 @@ fn run() -> Result<(), Box<dyn Error>> {
     let log = Logger::stderr(if flags.is_on("v") { Level::Debug } else { Level::Info });
     let sync = !flags.is_on("no-sync");
     let options = Options {
-        data: PathBuf::from(flags.text("data")),
-        addr: flags.get("addr")?,
+        data,
+        addrs,
         metrics_addr: match flags.text("metrics-addr") {
             "" => None,
             _ => Some(flags.get("metrics-addr")?),
         },
         cores: flags.get("cores")?,
+        memory: match flags.get::<u64>("memory")? {
+            0 => machine_memory().map_or(DEFAULT_MEMORY, |bytes| bytes / 4),
+            megabytes => megabytes.saturating_mul(1_000_000),
+        },
         scrub_interval: flags.duration("scrub-interval")?,
         scrub_rate: flags.get::<u64>("scrub-rate")?.saturating_mul(1_000_000),
         store: gio_store::Options { sync },
@@ -74,9 +100,24 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let shutdown = Shutdown::new();
     stop_on_signals(&shutdown)?;
-    serve(options, &key, &shutdown, |addr| drop(log.info("listening").field("addr", addr)))?;
+    serve(options, &key, &shutdown, |addrs| {
+        for addr in addrs {
+            drop(log.info("listening").field("addr", addr));
+        }
+    })?;
     log.info("stopped");
     Ok(())
+}
+
+/// The limit if the size of the machine's memory is not known.
+const DEFAULT_MEMORY: u64 = 1 << 30;
+
+/// The machine's memory in bytes, where the system says it.
+fn machine_memory() -> Option<u64> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = info.lines().find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let kilobytes: u64 = line.trim().strip_suffix("kB")?.trim().parse().ok()?;
+    kilobytes.checked_mul(1024)
 }
 
 /// Lets requests under way finish on Ctrl-C or a request to stop. Being killed

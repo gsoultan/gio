@@ -1,6 +1,6 @@
 [package]
 name = "gio-node"
-description = "The part of a gio node that is written in Rust: today, its shard store"
+description = "The part of a gio node that is written in Rust: its storage engine"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 gio-crypto.workspace = true
+gio-erasure.workspace = true
 gio-format.workspace = true
 gio-obs.workspace = true
 gio-store.workspace = true

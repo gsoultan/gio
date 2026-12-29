@@ -1,8 +1,8 @@
 //! Runs `testdata/engine/engine.contract`, the behaviour every engine must
 //! have, in Go and in Rust.
 //!
-//! `erasure.contract` is parsed too. Its runner comes with the Rust
-//! erasure-coding engine.
+//! `erasure.contract` is parsed too. Its runner is among the tests of
+//! gio-erasure.
 
 use std::collections::HashMap;
 use std::io::{self, Read};
@@ -59,6 +59,12 @@ pub struct Step {
 }
 
 impl Step {
+    /// The text given for an option.
+    #[must_use]
+    pub fn text(&self, name: &str) -> Option<&str> {
+        self.options.get(name).map(String::as_str)
+    }
+
     /// The number given for an option.
     ///
     /// # Panics
@@ -161,7 +167,18 @@ pub fn run<E: Engine>(mut open: impl FnMut() -> E) {
     }
 }
 
-fn run_step(
+/// Runs one step of `engine.contract`, or one of `erasure.contract` that is
+/// about the engine alone. `content` is what the blob was stored with.
+///
+/// # Errors
+///
+/// Fails if the engine does.
+///
+/// # Panics
+///
+/// Panics if the engine does something else than the step says. `at` is where
+/// the step is, for the message.
+pub fn run_step(
     engine: &mut impl Engine,
     step: &Step,
     id: BlobId,

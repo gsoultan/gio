@@ -20,6 +20,16 @@ impl Blocks {
         self.total as usize & 63
     }
 
+    /// How many bytes are missing to fill the block that was started.
+    pub(crate) const fn missing(&self) -> usize {
+        BLOCK.wrapping_sub(self.used()) & 63
+    }
+
+    /// Counts blocks that were hashed without this, while no block was started.
+    pub(crate) const fn hashed(&mut self, blocks: usize) {
+        self.total = self.total.wrapping_add((blocks as u64).wrapping_mul(BLOCK as u64));
+    }
+
     /// Passes every full block to `compress` and keeps the rest.
     #[inline]
     pub(crate) fn update(&mut self, mut data: &[u8], mut compress: impl FnMut(&[[u8; BLOCK]])) {

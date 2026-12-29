@@ -78,10 +78,15 @@ dependencies = [
  "gio-codec",
  "gio-crypto",
  "gio-format",
+ "gio-gf",
  "gio-obs",
  "gio-types",
  "libfuzzer-sys",
 ]
+
+[[package]]
+name = "gio-gf"
+version = "0.1.0"
 
 [[package]]
 name = "gio-obs"

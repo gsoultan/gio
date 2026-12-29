@@ -59,7 +59,8 @@ client := s3.New(s3.Options{
 | `--node-id` | | This node's id in the cluster file |
 | `--heal-interval` | `1h` | How often the cluster leader checks every object's shards |
 | `--scrub-interval` | `24h` | How often each node verifies its shard checksums; `0` disables |
-| `--shard-store` | none | URL of the [`gio-node`](#cluster) process that keeps this cluster node's shards |
+| `--shard-store` | none | The [`gio-node`](#cluster) process that keeps this cluster node's shards and codes its blobs, `http://host:port` or `unix:/path/to/socket` |
+| `--node-shards` | none | URL at which other nodes reach that process, for a node that joins and is not in the cluster file |
 | `--tls-cert`, `--tls-key` | | Serve HTTPS, for the S3 API, the console and metrics |
 | `--engine` | | Blob engine in another process, `http://host:port` or `unix:/path/to/socket`; by default blobs are stored under `--data` |
 | `--engine-secret-file` | | File with the secret shared with that engine. Also `GIO_ENGINE_SECRET_FILE` |
@@ -304,15 +305,25 @@ Every node needs the same root keys and master key. Clients can talk to any node
 - **Healing.** The leader checks every object's shards every `--heal-interval` and after membership changes. It rebuilds missing or corrupt shards, moves shards to where they belong after nodes are added or removed, and deletes shards nothing references. Each node verifies its own shards' checksums every `--scrub-interval` and sets corrupt ones aside for the healer.
 - Internal traffic between nodes is signed with the cluster secret, and the Raft transport authenticates connections with it. Use TLS (`--tls-cert`) or a private network between nodes, because shard data is sent in the clear otherwise.
 
-A node can keep its shards in `gio-node`, the shard store written in Rust, instead of in the Go process. The files are the same, so a node can switch in either direction with a restart, and a cluster may mix both:
+### Nodes on Rust
+
+`gio-node`, the engine written in Rust, can keep a node's shards and code its blobs instead of the Go process. The files are the same, so a node can switch in either direction with a restart, and a cluster may mix both:
 
 ```sh
 (cd rust && cargo build --release -p gio-node)
-rust/target/release/gio-node --cluster cluster.json --data /srv/gio/cluster --addr 127.0.0.1:9600
-gio server --cluster cluster.json --node-id n1 --data /srv/gio --shard-store http://127.0.0.1:9600 ...
+rust/target/release/gio-node --cluster cluster.json --data /srv/gio/cluster --addr 10.0.0.1:9600,unix:/run/gio/node.sock
+gio server --cluster cluster.json --node-id n1 --data /srv/gio --shard-store unix:/run/gio/node.sock ...
 ```
 
-`gio-node` then also verifies the checksums, and has its own `--scrub-interval`, `--scrub-rate` and `--metrics-addr`. Never run a node without `--shard-store` while `gio-node` uses its directory. It is new and does not make a whole cluster faster yet; [bench/README.md](bench/README.md) has the numbers.
+The Go process talks to it over the socket, and the other nodes over the network. Tell them where, with `"shards": "http://10.0.0.1:9600"` next to the node's `url` in the cluster file on every node; `gio cluster add --shards URL` and `gio server --node-shards URL` are for a node that joins later. Without it the other nodes reach the shards through the Go process, which works and is slower.
+
+- `gio-node` does not speak TLS yet. If a node has neither a `shards` URL nor an `http://` one, the others code their blobs in Go, and say so in the log. Requests are signed, but not encrypted: use a private network.
+- Never run a node without `--shard-store` while `gio-node` uses its directory.
+- `--memory` limits what blobs may take while they are stored and read. `gio-node` also verifies the checksums, and has its own `--scrub-interval`, `--scrub-rate` and `--metrics-addr`.
+
+A single server can use it too: `gio-node --blobs /srv/gio/engine --addr unix:/run/gio/node.sock --secret-file FILE`, and `gio server --data /srv/gio --engine unix:/run/gio/node.sock --engine-secret-file FILE`.
+
+[bench/README.md](bench/README.md) has the numbers, and compares them with MinIO.
 
 Administer the cluster from any node:
 
@@ -381,18 +392,18 @@ In a cluster, `meta` sends each write transaction through Raft: the leader recor
 
 gio is being ported to Rust one layer at a time, starting with the storage engine. The Rust code is in [rust/](rust/README.md) and uses no third-party crates. The aims are lower memory use, higher throughput, no allocation while serving a request, and no panics.
 
-The server you build today is still the Go one. A cluster node can [keep its shards in Rust](#cluster) with `--shard-store`; everything else is Go.
+The server you build today is still the Go one. It can [store its objects with the Rust engine](#nodes-on-rust), in a cluster with `--shard-store` and alone with `--engine`; everything else is Go.
 
 | Step | State |
 | --- | --- |
 | Foundations: hashes, record formats, logs and metrics in Rust, engine tests shared by Go and Rust, the [blob API](docs/blob-api.md), the [Go baseline](bench/README.md) | done |
 | Shard store: `gio-node` keeps a cluster node's shards, in the same files as Go | done |
-| Erasure coding, and the engine behind the blob API | next |
-| Healing, scrubbing and rebalancing | planned |
+| Erasure coding, and the engine behind the blob API: `gio-node` stores and reads the blobs of a cluster or a single server | done |
+| Healing, scrubbing and rebalancing | next |
 | Metadata store and Raft | planned |
 | S3 API and console | to be decided after the metadata store |
 
-The Go server and the Rust engine will talk through the blob API, so each step can replace its Go counterpart without changing the S3 API or the shard format on disk.
+The Go server and the Rust engine talk through the blob API, so each step can replace its Go counterpart without changing the S3 API or the shard format on disk.
 
 ## Testing
 
@@ -403,11 +414,13 @@ scripts/s3-tests.sh                 # Ceph s3-tests conformance suite, writes s3
 scripts/cluster-test.sh             # three-node cluster: kill -9 nodes, change the layout, check no data is lost
 scripts/crash-test.sh               # kill -9 a server during writes, check every object reads back
 MIXED=1 scripts/cluster-test.sh     # the same with four nodes, two of them on gio-node (needs cargo)
+MIXED=all scripts/cluster-test.sh   # and with all four of them on it
 SIDECAR=1 scripts/crash-test.sh     # the same with the shards in gio-node
+SIDECAR=single scripts/crash-test.sh   # and with a single server's blobs there
 scripts/bench.sh                    # throughput, latency, memory and processor time (bench/README.md)
 ```
 
-`ENGINE=remote scripts/s3-tests.sh` runs the suite with the blobs in a second process. The engines are also tested against the language-neutral files in [testdata/engine](testdata/engine/README.md), which the Rust port in [rust/](rust/README.md) shares.
+`ENGINE=remote scripts/s3-tests.sh` runs the suite with the blobs in a second process, `ENGINE=rust` with them in `gio-node`, and `ENGINE=cluster` against a cluster on `gio-node`. The engines are also tested against the language-neutral files in [testdata/engine](testdata/engine/README.md), which the Rust port in [rust/](rust/README.md) shares.
 
 CI runs all of them on every pull request. The s3-tests job fails if fewer than MIN_PASSED tests pass (see `scripts/s3-tests.sh`), so regressions show up while unimplemented features are still expected to fail.
 

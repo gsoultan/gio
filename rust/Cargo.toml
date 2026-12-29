@@ -16,13 +16,21 @@ publish = false
 bytesum = "0.1.0"
 gio-codec = { path = "crates/gio-codec" }
 gio-crypto = { path = "crates/gio-crypto" }
+gio-erasure = { path = "crates/gio-erasure" }
 gio-format = { path = "crates/gio-format" }
+gio-gf = { path = "crates/gio-gf" }
 gio-obs = { path = "crates/gio-obs" }
 gio-store = { path = "crates/gio-store" }
 gio-test = { path = "crates/gio-test" }
 gio-types = { path = "crates/gio-types" }
 kinetio = "0.3.5"
 kinetio-http = "0.2.6"
+
+# Until their next releases: Unix sockets, `ResponseWriter::lend`, `CoreServer`
+# and `Balance` in kinetio-http; `File::start_sync` in kinetio.
+[patch.crates-io]
+kinetio-http = { git = "https://github.com/gsoultan/kinetio-http", rev = "87cff72a8b1c90c5c9814b27d559fe07e3eb577d" }
+kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "aaf618032ed372593f542e61eb35611fd97d7747" }
 
 [workspace.lints.rust]
 missing_docs = "deny"

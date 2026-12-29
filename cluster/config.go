@@ -31,6 +31,10 @@ type NodeSpec struct {
 	URL string `json:"url"`
 	// Console is the node's admin console URL, if it runs one.
 	Console string `json:"console,omitempty"`
+	// Shards is the URL at which other nodes reach the node's gio-node, if
+	// it runs one, such as http://10.0.0.1:9600. Without it they reach its
+	// shards through URL, one hop further.
+	Shards string `json:"shards,omitempty"`
 }
 
 // Config is the cluster file every node is started with.
@@ -96,6 +100,11 @@ func (n NodeSpec) check() error {
 	u, err := url.Parse(n.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("node %s: url must be http(s)://host:port", n.ID)
+	}
+	if n.Shards != "" {
+		if _, socket, err := parseShardURL(n.Shards); err != nil || socket != "" {
+			return fmt.Errorf("node %s: shards must be http://host:port", n.ID)
+		}
 	}
 	return nil
 }
