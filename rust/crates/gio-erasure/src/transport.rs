@@ -37,6 +37,12 @@ pub trait Sink {
 
 /// Moves shards to and from nodes. A call that a node does not answer must fail
 /// in the end; the engine sets no time limits.
+///
+/// A connection to a node that was kept from an earlier call may turn out to be
+/// closed. The transport tries another one itself where it can. While a shard is
+/// written it cannot, and then the calls of [`Sink`] fail with
+/// [`ErrorKind::ConnectionAborted`](std::io::ErrorKind::ConnectionAborted): the
+/// engine starts once more if it still has all of the shard.
 pub trait Transport {
     /// How a node is reached.
     type Node;

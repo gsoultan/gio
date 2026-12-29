@@ -14,9 +14,13 @@
 //! [`Shared::open`] opens the directory once per process. Every core then has
 //! its own [`Store`], with its own buffers, so no request waits for a lock or
 //! allocates.
+//!
+//! A node without a cluster has no shards. It keeps every blob whole, as a
+//! file of [`Files`].
 
 #![forbid(unsafe_code)]
 
+mod files;
 mod list;
 mod metrics;
 mod paths;
@@ -33,12 +37,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
+pub use files::{FileUpload, Files, SharedFiles};
 pub use list::Listing;
 pub use metrics::Metrics;
 pub use read::Shard;
 pub use scrub::{Pass, Scrubber};
 pub use upload::Upload;
 
+use paths::Paths;
 use totals::Totals;
 
 /// The files of a store that every core shares.
@@ -84,16 +90,8 @@ impl Shared {
         for dir in [&shards, &temporary, &root.join("corrupt")] {
             fs::create_dir_all(dir)?;
         }
-        let lock = fs::File::create(root.join("lock"))?;
-        lock.try_lock().map_err(|err| match err {
-            TryLockError::Error(err) => err,
-            TryLockError::WouldBlock => {
-                io::Error::new(io::ErrorKind::ResourceBusy, "another process uses this shard store")
-            }
-        })?;
-        for file in fs::read_dir(&temporary)? {
-            fs::remove_file(file?.path())?;
-        }
+        let lock = take(root)?;
+        empty(&temporary)?;
         for first in 0..=u8::MAX {
             match fs::create_dir(shards.join(format!("{first:02x}"))) {
                 Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
@@ -117,6 +115,26 @@ impl Shared {
     }
 }
 
+/// Locks the directory `root` until the file is closed.
+fn take(root: &Path) -> io::Result<fs::File> {
+    let lock = fs::File::create(root.join("lock"))?;
+    lock.try_lock().map_err(|err| match err {
+        TryLockError::Error(err) => err,
+        TryLockError::WouldBlock => {
+            io::Error::new(io::ErrorKind::ResourceBusy, "another process uses this directory")
+        }
+    })?;
+    Ok(lock)
+}
+
+/// Removes what uploads that a crash cut off have left.
+fn empty(temporary: &Path) -> io::Result<()> {
+    for file in fs::read_dir(temporary)? {
+        fs::remove_file(file?.path())?;
+    }
+    Ok(())
+}
+
 /// One core's view of the store.
 #[derive(Clone, Debug)]
 pub struct Store(Rc<Core>);
@@ -124,8 +142,7 @@ pub struct Store(Rc<Core>);
 #[derive(Debug)]
 struct Core {
     shared: Arc<Shared>,
-    /// Buffers that paths are put together in, for reuse.
-    paths: RefCell<Vec<PathBuf>>,
+    paths: Paths,
     /// The directories under `shards`, opened when first written to and kept
     /// open to flush them.
     dirs: RefCell<Vec<Option<Rc<kinetio::fs::File>>>>,
@@ -138,7 +155,7 @@ impl Store {
     #[must_use]
     pub fn new(shared: Arc<Shared>) -> Self {
         let dirs = RefCell::new((0..=u8::MAX).map(|_| None).collect());
-        Self(Rc::new(Core { shared, paths: RefCell::default(), dirs, likely: Cell::new(0) }))
+        Self(Rc::new(Core { shared, paths: Paths::default(), dirs, likely: Cell::new(0) }))
     }
 
     /// The store's counters.

@@ -10,11 +10,11 @@ use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use gio_crypto::{HmacKey, crc32c};
+use gio_crypto::{HmacKey, Sha256, crc32c};
 use gio_format::{Footer, auth};
-use gio_node::{Options, serve};
+use gio_node::{Addr, Data, Options, serve};
 use gio_obs::log::{Level, Logger};
-use gio_test::data::bytes;
+use gio_test::data::{bytes, hex};
 use kinetio_http::Shutdown;
 use kinetio_http::client::ClientConn;
 
@@ -24,6 +24,7 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 pub struct Node {
     pub addr: SocketAddr,
     pub dir: PathBuf,
+    options: Options,
     shutdown: Shutdown,
     thread: Option<JoinHandle<()>>,
 }
@@ -34,25 +35,43 @@ impl Node {
         let name = format!("gio-node-{}-{}", std::process::id(), NEXT.fetch_add(1, Relaxed));
         let dir = std::env::temp_dir().join(name);
         let mut options = Options {
-            data: dir.clone(),
-            addr: ([127, 0, 0, 1], 0).into(),
+            data: Data::Cluster(dir.clone()),
+            addrs: vec![Addr::Tcp(([127, 0, 0, 1], 0).into())],
             metrics_addr: None,
             cores: 1,
+            memory: 100_000_000,
             scrub_interval: Duration::ZERO,
             scrub_rate: 0,
             store: gio_store::Options::default(),
             log: Logger::stderr(Level::Error),
         };
         change(&mut options);
-        let (shutdown, (ready, started)) = (Shutdown::new(), mpsc::channel());
-        let stop = shutdown.clone();
-        let thread = std::thread::spawn(move || {
+        let mut node =
+            Self { addr: ([127, 0, 0, 1], 0).into(), dir, options, shutdown: Shutdown::new(), thread: None };
+        node.run();
+        node
+    }
+
+    fn run(&mut self) {
+        let (ready, started) = mpsc::channel();
+        let (options, stop) = (self.options.clone(), self.shutdown.clone());
+        self.thread = Some(std::thread::spawn(move || {
             let ready = std::sync::Mutex::new(ready);
             let key = HmacKey::new(SECRET);
-            serve(options, &key, &stop, |addr| ready.lock().unwrap().send(addr).unwrap()).unwrap();
-        });
-        let addr = started.recv_timeout(TIMEOUT).unwrap();
-        Self { addr, dir, shutdown, thread: Some(thread) }
+            serve(options, &key, &stop, |addrs| ready.lock().unwrap().send(addrs.to_vec()).unwrap()).unwrap();
+        }));
+        let addrs = started.recv_timeout(TIMEOUT).unwrap();
+        let tcp = addrs.iter().find_map(|addr| if let Addr::Tcp(addr) = addr { Some(*addr) } else { None });
+        self.addr = tcp.unwrap();
+    }
+
+    /// Stops it and starts it again at the same address.
+    pub fn restart(&mut self) {
+        self.shutdown.shutdown();
+        self.thread.take().unwrap().join().unwrap();
+        self.shutdown = Shutdown::new();
+        self.options.addrs = vec![Addr::Tcp(self.addr)];
+        self.run();
     }
 
     pub async fn connect(&self) -> Client {
@@ -69,6 +88,23 @@ impl Drop for Node {
         if !std::thread::panicking() {
             result.unwrap();
         }
+    }
+}
+
+/// Sends every node the list of all, with a layout.
+pub async fn join(nodes: &[Node], data: u8, parity: u8) {
+    for (n, node) in nodes.iter().enumerate() {
+        let list: Vec<_> = nodes
+            .iter()
+            .enumerate()
+            .map(|(n, node)| format!(r#"{{"id":"n{n}","active":true,"url":"http://{}"}}"#, node.addr))
+            .collect();
+        let json =
+            format!(r#"{{"self":"n{n}","data":{data},"parity":{parity},"nodes":[{}]}}"#, list.join(","));
+        let mut sha = Sha256::new();
+        sha.update(json.as_bytes());
+        let path = format!("/_gio/v1/cluster/{}", hex(&sha.finish()));
+        assert_eq!(node.connect().await.put(&path, json.as_bytes(), &mut Vec::new()).await, 204);
     }
 }
 

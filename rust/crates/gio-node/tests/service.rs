@@ -191,10 +191,11 @@ fn a_second_node_is_kept_out() {
     let node = Node::start(|_| {});
     let taken = |data: &Path, addr| {
         let options = gio_node::Options {
-            data: data.to_owned(),
-            addr,
+            data: gio_node::Data::Cluster(data.to_owned()),
+            addrs: vec![gio_node::Addr::Tcp(addr)],
             metrics_addr: None,
             cores: 1,
+            memory: 0,
             scrub_interval: Duration::ZERO,
             scrub_rate: 0,
             store: gio_store::Options::default(),

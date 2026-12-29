@@ -13,12 +13,12 @@ const ALLOCATE: u64 = 1 << 20;
 
 /// A shard on its way to the disk. Until [`Upload::commit`] nobody sees it, and
 /// dropped before that it leaves nothing behind.
-pub struct Upload<'a> {
-    store: &'a Store,
+pub struct Upload {
+    store: Store,
     blob: BlobId,
     index: u8,
     file: File,
-    temporary: Place<'a>,
+    temporary: Place,
     tail: Tail,
     renamed: bool,
 }
@@ -30,11 +30,12 @@ impl Store {
     /// # Errors
     ///
     /// Fails if the file cannot be made or the disk has no room for it.
-    pub async fn upload(&self, blob: BlobId, index: u8, length: Option<u64>) -> Result<Upload<'_>, Error> {
+    pub async fn upload(&self, blob: BlobId, index: u8, length: Option<u64>) -> Result<Upload, Error> {
         let number = self.0.shared.uploads.fetch_add(1, Relaxed);
         let temporary = self.0.temporary(blob, number);
         let file = File::create(&temporary).await?;
-        let upload = Upload { store: self, blob, index, file, temporary, tail: Tail::new(), renamed: false };
+        let upload =
+            Upload { store: self.clone(), blob, index, file, temporary, tail: Tail::new(), renamed: false };
         if let Some(length) = length.filter(|length| *length >= ALLOCATE) {
             match upload.file.allocate(0, length).await {
                 Err(err) if err.kind() == ErrorKind::StorageFull => return Err(err.into()),
@@ -46,7 +47,7 @@ impl Store {
     }
 }
 
-impl Upload<'_> {
+impl Upload {
     /// Writes the next piece of the file. The buffer comes back as it was.
     ///
     /// # Errors
@@ -89,7 +90,7 @@ impl Upload<'_> {
     }
 }
 
-impl Drop for Upload<'_> {
+impl Drop for Upload {
     fn drop(&mut self) {
         if !self.renamed {
             // Blocks for a moment. This happens when a client disconnects, and

@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 
@@ -53,17 +53,44 @@ impl<T: Transport> Buffers<T> {
 }
 
 /// The buffers that no request is using.
-pub(crate) type Pool<T> = Rc<RefCell<Vec<Buffers<T>>>>;
+pub(crate) struct Pool<T: Transport> {
+    unused: RefCell<Vec<Buffers<T>>>,
+    /// The fewest there were since the pool was trimmed.
+    fewest: Cell<usize>,
+    /// How many it may hold.
+    keep: usize,
+}
+
+impl<T: Transport> Pool<T> {
+    pub(crate) fn new(keep: usize) -> Rc<Self> {
+        Rc::new(Self { unused: RefCell::default(), fewest: Cell::new(0), keep })
+    }
+
+    /// Frees half of the buffers that were not needed since the last call, so
+    /// that a steady load never has to allocate them again.
+    pub(crate) fn trim(&self) {
+        if let Ok(mut unused) = self.unused.try_borrow_mut() {
+            // The last ones are used first, so the first were not used.
+            let count = self.fewest.get().div_ceil(2).min(unused.len());
+            unused.drain(..count);
+            self.fewest.set(unused.len());
+        }
+    }
+}
 
 /// Buffers that go back to their pool, also if the request is dropped.
 pub(crate) struct Lent<T: Transport> {
-    pool: Pool<T>,
+    pool: Rc<Pool<T>>,
     buffers: Buffers<T>,
 }
 
 impl<T: Transport> Lent<T> {
-    pub(crate) fn new(pool: &Pool<T>) -> Self {
-        let kept = pool.try_borrow_mut().ok().and_then(|mut pool| pool.pop());
+    pub(crate) fn new(pool: &Rc<Pool<T>>) -> Self {
+        let kept = pool.unused.try_borrow_mut().ok().and_then(|mut unused| {
+            let kept = unused.pop();
+            pool.fewest.set(pool.fewest.get().min(unused.len()));
+            kept
+        });
         Self { pool: pool.clone(), buffers: kept.unwrap_or_default() }
     }
 }
@@ -86,8 +113,10 @@ impl<T: Transport> Drop for Lent<T> {
     fn drop(&mut self) {
         // First, since dropping a shard may take a while.
         self.buffers.release();
-        if let Ok(mut pool) = self.pool.try_borrow_mut() {
-            pool.push(std::mem::take(&mut self.buffers));
+        if let Ok(mut unused) = self.pool.unused.try_borrow_mut()
+            && unused.len() < self.pool.keep
+        {
+            unused.push(std::mem::take(&mut self.buffers));
         }
     }
 }

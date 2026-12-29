@@ -9,6 +9,9 @@ use crate::buffers::{Buffers, Lent, Pool};
 use crate::each::each;
 use crate::{Cluster, Layout, Transport, rank};
 
+/// Buffers a core keeps at least.
+const MIN_KEEP: usize = 16;
+
 /// How an engine works.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -16,8 +19,8 @@ pub struct Options {
     pub block: usize,
     /// The longest blob that is mirrored instead of coded. At most `block`.
     pub small: usize,
-    /// How many blobs this core stores at a time. More wait. Each needs memory
-    /// for a block and its parity.
+    /// How many blobs this core stores at a time, if they are not small. More
+    /// wait. Each needs memory for a block and its parity.
     pub writes: usize,
     /// How many blobs this core reads at a time, if they do not fit in one
     /// answer of a node. More wait. Each needs memory for a block.
@@ -39,7 +42,7 @@ pub(crate) struct Core<T: Transport> {
     cluster: RefCell<Rc<Cluster<T::Node>>>,
     /// A coder for each layout that was needed so far.
     coders: RefCell<Vec<Rc<Coder>>>,
-    pool: Pool<T>,
+    pool: Rc<Pool<T>>,
     writes: Semaphore,
     reads: Semaphore,
 }
@@ -61,7 +64,8 @@ impl<T: Transport> Engine<T> {
             options,
             cluster: RefCell::new(Rc::new(cluster)),
             coders: RefCell::default(),
-            pool: Pool::default(),
+            // More than that are in use only while many small blobs are.
+            pool: Pool::new(options.writes.saturating_add(options.reads).max(MIN_KEEP)),
             writes: Semaphore::new(options.writes.max(1)),
             reads: Semaphore::new(options.reads.max(1)),
         }))
@@ -87,17 +91,10 @@ impl<T: Transport> Engine<T> {
         drop(before);
     }
 
-    /// Frees half of the buffers that no request is using. Called now and then,
-    /// it gives back the memory of a busy hour.
+    /// Frees half of the buffers that no request needed since the last call.
+    /// Called now and then, it gives back the memory of a busy hour.
     pub fn trim(&self) {
-        let unused = match self.0.pool.try_borrow_mut() {
-            Ok(mut pool) => {
-                let keep = pool.len() / 2;
-                pool.split_off(keep)
-            }
-            Err(_) => return,
-        };
-        drop(unused);
+        self.0.pool.trim();
     }
 
     /// Deletes a blob. Shards on nodes that do not answer stay behind.

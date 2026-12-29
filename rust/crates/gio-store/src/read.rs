@@ -13,8 +13,8 @@ const MAX_PROBES: u32 = 64;
 /// deleted meanwhile.
 #[derive(Debug)]
 pub struct Shard {
-    file: File,
-    size: u64,
+    pub(crate) file: File,
+    pub(crate) size: u64,
 }
 
 impl Shard {

@@ -1,3 +1,4 @@
+use std::io::ErrorKind;
 use std::num::NonZeroU64;
 
 use gio_crypto::{Md5, crc32c};
@@ -34,15 +35,22 @@ struct Input<'a, S> {
 }
 
 impl<S: Source> Input<'_, S> {
-    /// Fills a block, `part` bytes in each shard after room for its checksum.
-    /// Returns how many bytes that were. After that it is known whether more
-    /// follow: `ended` says so.
-    async fn fill(&mut self, block: usize, part: usize, shards: &mut [Vec<u8>]) -> Result<usize, Error> {
-        for shard in &mut *shards {
-            shard.clear();
-            shard.extend_from_slice(&[0; CRC]);
+    /// Fills a block that holds `filled` bytes up to `block` bytes, `part` in
+    /// each shard after room for its checksum. Returns how many it holds then.
+    /// After that it is known whether more follow: `ended` says so.
+    async fn fill(
+        &mut self,
+        mut filled: usize,
+        block: usize,
+        part: usize,
+        shards: &mut [Vec<u8>],
+    ) -> Result<usize, Error> {
+        if filled == 0 {
+            for shard in &mut *shards {
+                shard.clear();
+                shard.extend_from_slice(&[0; CRC]);
+            }
         }
-        let mut filled = 0usize;
         loop {
             if self.used >= self.piece.len() {
                 self.piece.clear();
@@ -162,6 +170,26 @@ fn copy_first(shards: &mut [Vec<u8>], data: usize) {
     }
 }
 
+/// Writes a piece of a shard to its node, which `start` starts to store it on if
+/// there is no `sink` yet. After the last piece there is none any more.
+async fn send<S: Sink>(
+    sink: &mut Option<S>,
+    start: impl AsyncFn() -> Result<S, Error>,
+    piece: &mut Vec<u8>,
+    last: bool,
+) -> Result<(), Error> {
+    let mut open = match sink.take() {
+        Some(open) => open,
+        None => start().await?,
+    };
+    open.write(piece).await?;
+    if last {
+        return open.commit().await;
+    }
+    *sink = Some(open);
+    Ok(())
+}
+
 impl<T: Transport> Engine<T> {
     /// Stores everything `source` returns as `blob`. Nobody sees the blob before
     /// this returns. If it is dropped before that, some shards may stay behind,
@@ -174,7 +202,6 @@ impl<T: Transport> Engine<T> {
     pub async fn put(&self, blob: BlobId, source: &mut impl Source) -> Result<BlobInfo, Error> {
         let core = &*self.0;
         let cluster = self.cluster();
-        let _permit = core.may_write().await?;
         let mut buffers = core.buffers();
         let nodes = order(&cluster, blob, &mut buffers.order);
         if nodes == 0 {
@@ -206,9 +233,20 @@ impl<T: Transport> Engine<T> {
             buffers.shards.resize_with(most, Vec::new);
         }
         let mut first = true;
+        // A small blob needs so little memory that it does not wait for any.
+        let mut permit = None;
         loop {
             let filling = buffers.shards.get_mut(..layout.data.get().into()).ok_or(Error::Corrupt)?;
-            let len = input.fill(options.block, part, filling).await?;
+            let mut len = 0;
+            if first {
+                len = input.fill(0, options.small, part, filling).await?;
+            }
+            if !input.ended {
+                if permit.is_none() {
+                    permit = Some(core.may_write().await?);
+                }
+                len = input.fill(len, options.block, part, filling).await?;
+            }
             let last = input.ended;
             if first {
                 let split = usize::from(layout.data.get());
@@ -252,22 +290,20 @@ impl<T: Transport> Engine<T> {
             let work = (0..=u8::MAX).zip(targets).zip(&mut *shards).zip(&mut buffers.sinks);
             each(work, |(((index, target), shard), slot)| async move {
                 let mut sink = match std::mem::replace(slot, Slot::Failed) {
-                    Slot::Waiting => {
-                        let Some(target) = target else { return };
-                        match core.transport.put(&target.node, blob, index, length).await {
-                            Ok(sink) => sink,
-                            Err(_) => return,
-                        }
-                    }
-                    Slot::Open(sink) => sink,
+                    Slot::Waiting => None,
+                    Slot::Open(sink) => Some(sink),
                     Slot::Stored | Slot::Failed => return,
                 };
-                if sink.write(shard).await.is_ok() {
-                    if !last {
-                        *slot = Slot::Open(sink);
-                    } else if sink.commit().await.is_ok() {
-                        *slot = Slot::Stored;
-                    }
+                let again = sink.is_none();
+                let Some(target) = target else { return };
+                let start = || core.transport.put(&target.node, blob, index, length);
+                let mut sent = send(&mut sink, start, shard, last).await;
+                if again && sent == Err(Error::Io(ErrorKind::ConnectionAborted)) {
+                    sink = None;
+                    sent = send(&mut sink, start, shard, last).await;
+                }
+                if sent.is_ok() {
+                    *slot = sink.map_or(Slot::Stored, Slot::Open);
                 }
             })
             .await;

@@ -33,6 +33,21 @@ pub fn parse(header: Option<&str>, size: u64) -> Range {
         .map_or(Range::Unsatisfiable, |(start, end)| Range::Part { start, end })
 }
 
+/// Reads a `Range` header as the blob API does, which knows only `first-last`
+/// and `first-`. Nothing is returned for anything else: it is a mistake then, and
+/// not to be answered with the whole blob.
+#[must_use]
+pub fn parse_strict(header: Option<&str>, size: u64) -> Option<Range> {
+    let Some(header) = header else { return Some(Range::Whole) };
+    let range = header.strip_prefix("bytes=")?.as_bytes();
+    if range.first() == Some(&b'-') {
+        return None;
+    }
+    let (start, end) = part(range, u64::MAX)?;
+    let end = end.min(size);
+    Some(if start < end { Range::Part { start, end } } else { Range::Unsatisfiable })
+}
+
 fn part(range: &[u8], size: u64) -> Option<(u64, u64)> {
     let dash = range.iter().position(|c| *c == b'-')?;
     let (first, last) = (range.get(..dash)?, range.get(dash.checked_add(1)?..)?);
@@ -52,6 +67,29 @@ fn part(range: &[u8], size: u64) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_ranges() {
+        let part = |start, end| Some(Range::Part { start, end });
+        for (header, want) in [
+            ("bytes=0-0", part(0, 1)),
+            ("bytes=3-", part(3, 10)),
+            ("bytes=3-99", part(3, 10)),
+            ("bytes=10-", Some(Range::Unsatisfiable)),
+            ("bytes=10-12", Some(Range::Unsatisfiable)),
+            ("bytes=-3", None),
+            ("bytes=3-2", None),
+            ("bytes=0-1,3-4", None),
+            ("bytes=", None),
+            ("bytes=a-", None),
+            ("items=0-1", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_strict(Some(header), 10), want, "{header}");
+        }
+        assert_eq!(parse_strict(None, 0), Some(Range::Whole));
+        assert_eq!(parse_strict(Some("bytes=0-"), 0), Some(Range::Unsatisfiable));
+    }
 
     #[test]
     fn ranges() {
