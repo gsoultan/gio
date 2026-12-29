@@ -26,6 +26,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "gio-erasure"
+version = "0.1.0"
+dependencies = [
+ "gio-crypto",
+ "gio-format",
+ "gio-gf",
+ "gio-test",
+ "gio-types",
+ "kinetio",
+]
+
+[[package]]
 name = "gio-format"
 version = "0.1.0"
 dependencies = [

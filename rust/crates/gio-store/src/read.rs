@@ -1,6 +1,6 @@
 use std::io::{self, ErrorKind};
 
-use gio_format::ShardName;
+use gio_format::{Indexes, ShardName};
 use gio_types::{BlobId, Error};
 use kinetio::fs::{self, File, ReadDir};
 
@@ -47,25 +47,6 @@ impl Shard {
                 Err(err) => Err(err.into()),
             };
         }
-    }
-}
-
-/// Which shards of a blob there are.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Indexes([u64; 4]);
-
-impl Indexes {
-    fn insert(&mut self, index: u8) {
-        if let Some(word) = self.0.get_mut(usize::from(index / 64)) {
-            *word |= 1 << (index % 64);
-        }
-    }
-
-    /// The indexes, from the lowest.
-    pub fn iter(self) -> impl Iterator<Item = u8> {
-        (0..=u8::MAX).filter(move |index| {
-            self.0.get(usize::from(index / 64)).is_some_and(|word| word >> (index % 64) & 1 == 1)
-        })
     }
 }
 

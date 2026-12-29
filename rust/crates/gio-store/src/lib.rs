@@ -35,7 +35,7 @@ use std::sync::atomic::AtomicU64;
 
 pub use list::Listing;
 pub use metrics::Metrics;
-pub use read::{Indexes, Shard};
+pub use read::Shard;
 pub use scrub::{Pass, Scrubber};
 pub use upload::Upload;
 

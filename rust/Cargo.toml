@@ -16,6 +16,7 @@ publish = false
 bytesum = "0.1.0"
 gio-codec = { path = "crates/gio-codec" }
 gio-crypto = { path = "crates/gio-crypto" }
+gio-erasure = { path = "crates/gio-erasure" }
 gio-format = { path = "crates/gio-format" }
 gio-gf = { path = "crates/gio-gf" }
 gio-obs = { path = "crates/gio-obs" }
