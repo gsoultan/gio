@@ -26,9 +26,11 @@ gio-types = { path = "crates/gio-types" }
 kinetio = "0.3.5"
 kinetio-http = "0.2.6"
 
-# Until its next release, which has Unix sockets and `ResponseWriter::lend`.
+# Until their next releases: Unix sockets, `ResponseWriter::lend`, `CoreServer`
+# and `Balance` in kinetio-http; `File::start_sync` in kinetio.
 [patch.crates-io]
-kinetio-http = { git = "https://github.com/gsoultan/kinetio-http", rev = "3dc2868d0ed137047ed7aa8a971fbd222174b64f" }
+kinetio-http = { git = "https://github.com/gsoultan/kinetio-http", rev = "87cff72a8b1c90c5c9814b27d559fe07e3eb577d" }
+kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "aaf618032ed372593f542e61eb35611fd97d7747" }
 
 [workspace.lints.rust]
 missing_docs = "deny"

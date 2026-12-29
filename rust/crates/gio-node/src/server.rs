@@ -9,11 +9,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gio_crypto::HmacKey;
+use gio_erasure::Hasher;
 use gio_obs::log::Logger;
 use gio_obs::metrics::Registry;
 use gio_store::{Files, Shared, SharedFiles, Store};
 use kinetio::net::TcpListener;
-use kinetio_http::{Config, Request, Response, Shutdown, serve_on, service_fn};
+use kinetio_http::{Balance, Config, CoreServer, Request, Response, Shutdown, serve_on, service_fn};
 
 use crate::members::{Coded, Current};
 use crate::metrics::Metrics;
@@ -147,7 +148,8 @@ pub fn serve(
         cores => cores,
     };
     let coding = coding(options.memory, cores);
-    let (options, ready, bound, addrs) = (&options, &ready, &bound, &addrs);
+    let balance = Balance::new(cores);
+    let (options, ready, bound, addrs, balance) = (&options, &ready, &bound, &addrs, &balance);
     let cores = kinetio::Builder::new().workers(cores).run(move |core| {
         let (opened, metrics, registry) = (opened.clone(), metrics.clone(), registry.clone());
         async move {
@@ -167,8 +169,14 @@ pub fn serve(
                     Kept::Shards(store, Coded::new(nodes, coding, current))
                 }
             };
-            let node =
-                Node(Rc::new(Core { kept, key, metrics, log: options.log, buffers: RefCell::default() }));
+            let node = Node(Rc::new(Core {
+                kept,
+                key,
+                metrics,
+                log: options.log,
+                hasher: Hasher::default(),
+                buffers: RefCell::default(),
+            }));
             if core == 0 {
                 if let Some(addr) = metrics_addr {
                     kinetio::spawn(serve_metrics(TcpListener::bind(addr)?, registry, shutdown.clone()));
@@ -180,14 +188,10 @@ pub fn serve(
             // Longer than the Go node keeps an idle connection, so that it
             // never sends a shard down one that is being closed.
             config.keep_alive_timeout = Duration::from_secs(150);
-            let mut servers = Vec::new();
-            for listener in listening {
-                servers.push(kinetio::spawn(listener.serve(node.clone(), config, shutdown.clone())));
-            }
-            for server in servers {
-                server.await.map_err(|_| io::Error::other("a server stopped"))??;
-            }
-            Ok(())
+            // The Go node keeps its connections, and those of a few large
+            // blobs could all be on one core.
+            let server = CoreServer::new(node, config).with_shutdown(shutdown.clone()).balance(balance, core);
+            listening.into_iter().fold(server, |server, listener| listener.add_to(server)).serve().await
         }
     })?;
     cores.into_iter().collect()
@@ -222,11 +226,11 @@ enum Listening {
 }
 
 impl Listening {
-    async fn serve(self, node: Node, config: Config, shutdown: Shutdown) -> io::Result<()> {
+    fn add_to(self, server: CoreServer<Node>) -> CoreServer<Node> {
         match self {
-            Self::Tcp(listener) => serve_on(listener, node, config, Some(shutdown)).await,
+            Self::Tcp(listener) => server.listen(listener),
             #[cfg(unix)]
-            Self::Unix(listener) => kinetio_http::serve_unix_on(listener, node, config, Some(shutdown)).await,
+            Self::Unix(listener) => server.listen_unix(listener),
         }
     }
 }

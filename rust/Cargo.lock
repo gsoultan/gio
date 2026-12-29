@@ -62,6 +62,7 @@ dependencies = [
  "gio-codec",
  "gio-crypto",
  "gio-format",
+ "gio-gf",
  "gio-obs",
  "gio-types",
 ]
@@ -115,8 +116,7 @@ version = "0.1.0"
 [[package]]
 name = "kinetio"
 version = "0.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b57edf83b1b110da87a821d18c947eaeae39fd2dc60fb69dc9c0796b12ba9d51"
+source = "git+https://github.com/gsoultan/kinetio?rev=aaf618032ed372593f542e61eb35611fd97d7747#aaf618032ed372593f542e61eb35611fd97d7747"
 dependencies = [
  "kinetio-macros",
 ]
@@ -124,7 +124,7 @@ dependencies = [
 [[package]]
 name = "kinetio-http"
 version = "0.2.6"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=3dc2868d0ed137047ed7aa8a971fbd222174b64f#3dc2868d0ed137047ed7aa8a971fbd222174b64f"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=87cff72a8b1c90c5c9814b27d559fe07e3eb577d#87cff72a8b1c90c5c9814b27d559fe07e3eb577d"
 dependencies = [
  "kinetio-http-codec",
  "kinetio-http-compress",
@@ -140,7 +140,7 @@ dependencies = [
 [[package]]
 name = "kinetio-http-codec"
 version = "0.2.6"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=3dc2868d0ed137047ed7aa8a971fbd222174b64f#3dc2868d0ed137047ed7aa8a971fbd222174b64f"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=87cff72a8b1c90c5c9814b27d559fe07e3eb577d#87cff72a8b1c90c5c9814b27d559fe07e3eb577d"
 dependencies = [
  "kinetio-http-core",
 ]
@@ -148,17 +148,17 @@ dependencies = [
 [[package]]
 name = "kinetio-http-compress"
 version = "0.2.6"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=3dc2868d0ed137047ed7aa8a971fbd222174b64f#3dc2868d0ed137047ed7aa8a971fbd222174b64f"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=87cff72a8b1c90c5c9814b27d559fe07e3eb577d#87cff72a8b1c90c5c9814b27d559fe07e3eb577d"
 
 [[package]]
 name = "kinetio-http-core"
 version = "0.2.6"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=3dc2868d0ed137047ed7aa8a971fbd222174b64f#3dc2868d0ed137047ed7aa8a971fbd222174b64f"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=87cff72a8b1c90c5c9814b27d559fe07e3eb577d#87cff72a8b1c90c5c9814b27d559fe07e3eb577d"
 
 [[package]]
 name = "kinetio-http-grpc"
 version = "0.2.6"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=3dc2868d0ed137047ed7aa8a971fbd222174b64f#3dc2868d0ed137047ed7aa8a971fbd222174b64f"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=87cff72a8b1c90c5c9814b27d559fe07e3eb577d#87cff72a8b1c90c5c9814b27d559fe07e3eb577d"
 dependencies = [
  "kinetio-http-compress",
  "kinetio-http-core",
@@ -170,7 +170,7 @@ dependencies = [
 [[package]]
 name = "kinetio-http-io"
 version = "0.2.6"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=3dc2868d0ed137047ed7aa8a971fbd222174b64f#3dc2868d0ed137047ed7aa8a971fbd222174b64f"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=87cff72a8b1c90c5c9814b27d559fe07e3eb577d#87cff72a8b1c90c5c9814b27d559fe07e3eb577d"
 dependencies = [
  "kinetio",
  "kinetio-http-codec",
@@ -182,17 +182,17 @@ dependencies = [
 [[package]]
 name = "kinetio-http-json"
 version = "0.2.6"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=3dc2868d0ed137047ed7aa8a971fbd222174b64f#3dc2868d0ed137047ed7aa8a971fbd222174b64f"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=87cff72a8b1c90c5c9814b27d559fe07e3eb577d#87cff72a8b1c90c5c9814b27d559fe07e3eb577d"
 
 [[package]]
 name = "kinetio-http-macros"
 version = "0.2.6"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=3dc2868d0ed137047ed7aa8a971fbd222174b64f#3dc2868d0ed137047ed7aa8a971fbd222174b64f"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=87cff72a8b1c90c5c9814b27d559fe07e3eb577d#87cff72a8b1c90c5c9814b27d559fe07e3eb577d"
 
 [[package]]
 name = "kinetio-http-protobuf"
 version = "0.2.6"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=3dc2868d0ed137047ed7aa8a971fbd222174b64f#3dc2868d0ed137047ed7aa8a971fbd222174b64f"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=87cff72a8b1c90c5c9814b27d559fe07e3eb577d#87cff72a8b1c90c5c9814b27d559fe07e3eb577d"
 dependencies = [
  "kinetio-http-json",
 ]
@@ -200,7 +200,7 @@ dependencies = [
 [[package]]
 name = "kinetio-http-service"
 version = "0.2.6"
-source = "git+https://github.com/gsoultan/kinetio-http?rev=3dc2868d0ed137047ed7aa8a971fbd222174b64f#3dc2868d0ed137047ed7aa8a971fbd222174b64f"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=87cff72a8b1c90c5c9814b27d559fe07e3eb577d#87cff72a8b1c90c5c9814b27d559fe07e3eb577d"
 dependencies = [
  "kinetio-http-core",
 ]
@@ -208,5 +208,4 @@ dependencies = [
 [[package]]
 name = "kinetio-macros"
 version = "0.3.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8681ace259d8c192d7b59a4c366e391e2323e7648ff455475ed2f11f0a0fb430"
+source = "git+https://github.com/gsoultan/kinetio?rev=aaf618032ed372593f542e61eb35611fd97d7747#aaf618032ed372593f542e61eb35611fd97d7747"
