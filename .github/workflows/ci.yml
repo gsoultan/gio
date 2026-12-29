@@ -57,11 +57,12 @@ jobs:
   s3-tests:
     # Ceph's S3 conformance suite. Fails only if the pass count drops
     # below MIN_PASSED in scripts/s3-tests.sh.
-    # "remote" stores the blobs in a second process, over the blob API.
+    # "remote" stores the blobs in a second process, over the blob API, and
+    # "rust" in gio-node. "cluster" is a cluster with gio-node under each node.
     strategy:
       fail-fast: false
       matrix:
-        engine: [local, remote]
+        engine: [local, remote, rust, cluster]
     runs-on: ubuntu-latest
     env:
       ENGINE: ${{ matrix.engine }}
@@ -73,6 +74,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - if: matrix.engine == 'rust' || matrix.engine == 'cluster'
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          cargo build --release --locked -p gio-node
+        working-directory: rust
       - name: run s3-tests
         run: scripts/s3-tests.sh
       - uses: actions/upload-artifact@v4
@@ -105,10 +111,10 @@ jobs:
       - name: crash test
         run: ROUNDS=12 scripts/crash-test.sh
 
-  rust-shard-store:
-    # Phase 1 exit gate of the move to Rust: Go and Rust read each other's
-    # shards, a cluster with half its nodes on gio-node loses a node (twice)
-    # and no data, and neither does a kill -9 during writes.
+  rust-engine:
+    # Exit gates of phases 1 and 2 of the move to Rust: Go and Rust read each
+    # other's shards, a cluster with half or all of its nodes on gio-node loses
+    # a node (twice) and no data, and neither does a kill -9 during writes.
     strategy:
       fail-fast: false
       matrix:
@@ -117,9 +123,15 @@ jobs:
             run: GIO_NODE="$PWD/rust/target/release/gio-node" go test -race -count=1 -v ./cluster
           - name: mixed cluster test
             run: MIXED=1 KEEP=1 scripts/cluster-test.sh
+          - name: Rust cluster test
+            run: MIXED=all KEEP=1 scripts/cluster-test.sh
           - name: crash test
             run: SIDECAR=1 ROUNDS=12 scripts/crash-test.sh
-    name: rust shard store (${{ matrix.name }})
+          - name: crash test of a single server
+            run: SIDECAR=single ROUNDS=12 scripts/crash-test.sh
+          - name: engine contract
+            run: scripts/contract-test.sh
+    name: rust engine (${{ matrix.name }})
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

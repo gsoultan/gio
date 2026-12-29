@@ -3,8 +3,8 @@
 The gateway stores objects as blobs through four calls: put, get, stat and
 delete (`engine.Engine`). This is the same contract over HTTP/1.1, so the
 engine can run in another process and in another language. The Go client is
-`engine/remote`, the Go server is `gio engine`, and the Rust engine will serve
-the same API.
+`engine/remote`. Two servers have the API: `gio engine` in Go, and `gio-node` in
+Rust, both for a single node's blobs and for a cluster's.
 
 The key words MUST and MAY are used as in RFC 2119.
 
@@ -42,8 +42,9 @@ new random id for every blob and never writes to one twice. Blobs do not change
 after they are written.
 
 A malformed id is 400, and another method is 405. An error has a plain-text
-message for logs as its body. `X-Gio-Error: blob-not-found` marks the one error
-clients act on; a 404 without it means that the server does not have this API.
+message for logs as its body. `X-Gio-Error` marks the errors that clients act on:
+`blob-not-found`, and `members-unknown` from a [cluster's engine](#clusters). A
+404 without it means that the server does not have this API.
 
 ### PUT
 
@@ -86,6 +87,31 @@ above. A server that does not keep the MD5 may read the whole blob to answer.
 
 204, also when the blob does not exist. Shards on nodes that cannot be reached
 are left to garbage collection.
+
+## Clusters
+
+An engine that spreads blobs over a cluster has to know its nodes. The gateway
+tells it, before the first blob and after every change:
+
+    PUT /_gio/v1/cluster/{sha256}
+
+    {"self": "n1", "data": 4, "parity": 2, "nodes": [
+      {"id": "n1", "active": true},
+      {"id": "n2", "active": true, "url": "http://10.0.0.2:9600"}]}
+
+- `sha256` is the hash of the body, in lower-case hex. It is part of the path,
+  so the signature covers the list too. The server MUST answer 400 if the body
+  does not match it.
+- `nodes` has every node, also those that are leaving (`"active": false`), from
+  which blobs are read and to which none are written. `url` is where a node has
+  its shards, and is left out for the node itself. It MUST be an `http://` URL.
+- 204: every request after this one uses the list. The server keeps it on disk,
+  so that a restart does not lose it.
+- 400: the list is not valid, and the one before stays.
+
+Until it has a list, the server answers requests for blobs with 503 and
+`X-Gio-Error: members-unknown`, and the gateway sends the list again. A server
+for a single node does not have this path and answers 404.
 
 ## Checking a server
 

@@ -12,6 +12,8 @@
 #            so the numbers compare versions and do not predict a real cluster
 #   engine-rust, single-rust, cluster-rust  the same with gio-node as the engine.
 #            Not among the defaults; need cargo
+#   minio    six MinIO servers with 4 data and 2 parity shards. Needs MINIO, the
+#            path of its binary; go install github.com/minio/minio@latest makes it
 #
 # The load generator runs on the same machine and takes its share of the
 # processor. Compare only results from the same machine.
@@ -83,6 +85,25 @@ for setup in ${SETUPS:-engine single cluster}; do
       pids+=("$!")
       wait_for "http://127.0.0.1:$base/"
       measure single --s3 "http://127.0.0.1:$base"
+      ;;
+    minio)
+      for i in 1 2 3 4 5 6; do
+        mkdir -p "$work/data/m$i"
+        # The disks are on one machine here, which it refuses otherwise.
+        MINIO_CI_CD=1 MINIO_BROWSER=off MINIO_STORAGE_CLASS_STANDARD=EC:2 \
+          MINIO_ROOT_USER="$AWS_ACCESS_KEY_ID" MINIO_ROOT_PASSWORD="$AWS_SECRET_ACCESS_KEY" \
+          "$MINIO" server --quiet --address "127.0.0.1:$((base + i))" \
+          "http://127.0.0.1:$((base + 1))/$work/data/m1" "http://127.0.0.1:$((base + 2))/$work/data/m2" \
+          "http://127.0.0.1:$((base + 3))/$work/data/m3" "http://127.0.0.1:$((base + 4))/$work/data/m4" \
+          "http://127.0.0.1:$((base + 5))/$work/data/m5" "http://127.0.0.1:$((base + 6))/$work/data/m6" \
+          > "$work/log$i" 2>&1 &
+        pids+=("$!")
+      done
+      for _ in $(seq 300); do
+        curl -sf -o /dev/null "http://127.0.0.1:$((base + 1))/minio/health/cluster" && break
+        sleep 0.1
+      done
+      measure minio-4+2 --s3 "http://127.0.0.1:$((base + 1))"
       ;;
     cluster|cluster-rust)
       nodes=""
