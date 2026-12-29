@@ -107,7 +107,10 @@ fn any_layout_survives_any_loss() {
 fn what_does_not_fit_is_refused() {
     let one = NonZeroU8::MIN;
     assert!(Coder::new(one, 255).is_some());
-    assert!(Coder::new(NonZeroU8::MAX, 1).is_some());
+    // Inverting a matrix of 255 rows takes Miri more than an hour.
+    if !cfg!(miri) {
+        assert!(Coder::new(NonZeroU8::MAX, 1).is_some());
+    }
     assert!(Coder::new(NonZeroU8::MAX, 2).is_none());
 
     let coder = coder(2, 1);
