@@ -303,11 +303,16 @@ impl Core {
             return self.refuse(out, StatusCode::BAD_REQUEST, "the body is not the one in the path").await;
         }
         match Members::parse(&json) {
-            Ok(members) => {
-                coded.current().set(members);
-                out.respond(StatusCode::NO_CONTENT, HeaderList::new());
-                Some(StatusCode::NO_CONTENT)
-            }
+            Ok(members) => match coded.current().set(members, &json) {
+                Ok(()) => {
+                    out.respond(StatusCode::NO_CONTENT, HeaderList::new());
+                    Some(StatusCode::NO_CONTENT)
+                }
+                Err(err) => {
+                    self.log.error("keeping the member list").field("err", &err);
+                    self.refuse(out, StatusCode::INTERNAL_SERVER_ERROR, err).await
+                }
+            },
             Err(why) => self.refuse(out, StatusCode::BAD_REQUEST, why).await,
         }
     }

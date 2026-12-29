@@ -10,10 +10,13 @@
 #
 #   scripts/cluster-test.sh            # needs go, aws, curl
 #   MIXED=1 scripts/cluster-test.sh    # needs cargo too
+#   MIXED=all scripts/cluster-test.sh
 #
-# With MIXED=1 there are four nodes, and nodes 2 and 4 keep their shards in
-# gio-node, the shard store written in Rust. The two nodes that are killed
-# follow each other, so one of each kind is lost and healed.
+# With MIXED=1 there are four nodes, and nodes 2 and 4 store with gio-node, the
+# engine written in Rust: node 2 the way it is set up at first, and node 4 over
+# a Unix socket and with a direct way to its shards for the others. The two nodes
+# that are killed follow each other, so one of each kind is lost and healed. With
+# MIXED=all every node has one.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -39,14 +42,18 @@ if [ -n "${MIXED:-}" ]; then
   count=4
   (cd "$root/rust" && cargo build --release --locked --quiet -p gio-node)
 fi
-in_rust() { [ -n "${MIXED:-}" ] && [ $(($1 % 2)) = 0 ]; }
+in_rust() { [ "${MIXED:-}" = all ] || { [ -n "${MIXED:-}" ] && [ $(($1 % 2)) = 0 ]; }; }
+# direct says whether the cluster file has the address of the node's gio-node.
+direct() { in_rust "$1" && [ "$1" -gt 2 ]; }
 head -c 32 /dev/urandom | base64 > "$work/master.key"
 cat > "$work/cluster.json" <<EOF
 {"secret": "$(head -c 32 /dev/urandom | base64)",
  "data": 2, "parity": 1,
  "nodes": [$(for i in $(seq $count); do
   [ "$i" = 1 ] || printf ','
-  printf '\n  {"id": "n%d", "raft": "127.0.0.1:%d", "url": "http://127.0.0.1:%d"}' "$i" $((base+10+i)) $((base+i))
+  printf '\n  {"id": "n%d", "raft": "127.0.0.1:%d", "url": "http://127.0.0.1:%d"' "$i" $((base+10+i)) $((base+i))
+  if direct "$i"; then printf ', "shards": "http://127.0.0.1:%d"' $((base+20+i)); fi
+  printf '}'
  done)
  ]}
 EOF
@@ -56,11 +63,12 @@ start() {
   local i=$1 shards=()
   if in_rust "$i"; then
     local port=$((base+20+i))
-    "$root/rust/target/release/gio-node" --data "$work/d$i/cluster" --addr "127.0.0.1:$port" \
+    "$root/rust/target/release/gio-node" --data "$work/d$i/cluster" --addr "127.0.0.1:$port,unix:$work/n$i.sock" \
       --cluster "$work/cluster.json" --cores 1 >> "$work/n$i.log" 2>&1 &
     sidecar[$i]=$!
     pids+=("$!")
     shards=(--shard-store "http://127.0.0.1:$port")
+    if direct "$i"; then shards=(--shard-store "unix:$work/n$i.sock"); fi
   fi
   "$work/gio" server --data "$work/d$i" --addr "127.0.0.1:$((base+i))" --console-addr "" \
     --cluster "$work/cluster.json" --node-id "n$i" --access-key $ak --secret-key $sk \

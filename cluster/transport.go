@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/gsoultan/gio/engine"
 )
@@ -23,9 +24,14 @@ func shardPath(id engine.BlobID, idx int) string {
 // do sends a signed internal request to a node. This node's own shards may be
 // in another process.
 func (n *Node) do(ctx context.Context, node, method, path string, body io.Reader, hdr http.Header) (*http.Response, error) {
-	base := n.nodeURL(node)
+	base, client := n.nodeURL(node), n.client
+	if strings.HasPrefix(path, shardPrefix) {
+		if direct := n.shardsURL(node); direct != "" {
+			base = direct
+		}
+	}
 	if node == n.self && n.shardURL != "" {
-		base = n.shardURL
+		base, client = n.shardURL, n.shardClient()
 	}
 	if base == "" {
 		return nil, fmt.Errorf("cluster: unknown node %q", node)
@@ -38,7 +44,7 @@ func (n *Node) do(ctx context.Context, node, method, path string, body io.Reader
 		req.Header[k] = v
 	}
 	signRequest(n.cfg.Secret, req)
-	return n.client.Do(req)
+	return client.Do(req)
 }
 
 func statusError(resp *http.Response) error {

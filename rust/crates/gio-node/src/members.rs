@@ -1,5 +1,7 @@
 use std::cell::Cell;
+use std::io;
 use std::num::NonZeroU8;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{Acquire, Release};
@@ -117,20 +119,40 @@ fn address(url: &str) -> Option<(Box<str>, u16)> {
 }
 
 /// The list all cores share, and its number: zero while there is none.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Current {
     number: AtomicU64,
     members: Mutex<Option<Arc<Members>>>,
+    /// Where it is kept for the next start.
+    file: PathBuf,
 }
 
 impl Current {
-    /// Every request that comes after this uses `members`, on every core.
-    pub(crate) fn set(&self, members: Members) {
+    /// Starts with the list that was used last, so that a restart goes unnoticed.
+    /// The Go node sends every list before it relies on it, and the first when it
+    /// starts, so this one is either still right or not used.
+    pub(crate) fn open(dir: &Path) -> Self {
+        let file = dir.join("members.json");
+        let last = std::fs::read(&file).ok().and_then(|json| Members::parse(&json).ok());
+        Self { number: AtomicU64::new(last.is_some().into()), members: Mutex::new(last.map(Arc::new)), file }
+    }
+
+    /// Every request that comes after this uses `members`, on every core. `json`
+    /// is what they were read from. Blocks for a moment.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the list cannot be kept. Nothing changes then.
+    pub(crate) fn set(&self, members: Members, json: &[u8]) -> io::Result<()> {
         let mut current = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         if current.as_deref() != Some(&members) {
+            let new = self.file.with_extension("new");
+            std::fs::write(&new, json)?;
+            std::fs::rename(&new, &self.file)?;
             *current = Some(Arc::new(members));
             self.number.store(self.number.load(Acquire).saturating_add(1), Release);
         }
+        Ok(())
     }
 
     /// The number of the list there is now.

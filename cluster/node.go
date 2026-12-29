@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gsoultan/gio/engine"
 	"github.com/gsoultan/gio/engine/erasure"
 	"github.com/gsoultan/gio/meta"
 	"github.com/hashicorp/go-hclog"
@@ -44,9 +46,10 @@ type Options struct {
 	// ScrubInterval is how often this node verifies its shards' checksums.
 	// Defaults to 24 hours; negative disables scrubbing.
 	ScrubInterval time.Duration
-	// ShardStore is the URL of a gio-node process that keeps this node's
-	// shards under DataDir/cluster instead of this process, such as
-	// http://127.0.0.1:9600. It also scrubs them.
+	// ShardStore is the address of a gio-node process that keeps this node's
+	// shards under DataDir/cluster instead of this process, and codes and
+	// reads the cluster's blobs while this node leads: http://127.0.0.1:9600
+	// or unix:/path/to/socket. It also scrubs the shards.
 	ShardStore string
 	// GCGrace is how old an unreferenced shard must be before it is
 	// deleted. Defaults to one hour.
@@ -71,11 +74,15 @@ type Node struct {
 	logs     *logStore
 	trans    *raft.NetworkTransport
 	client   *http.Client
+	local    *http.Client // reaches shardURL; client does if it is nil
 	log      *slog.Logger
 	api      http.Handler
 
-	// Engine stores object bytes across the cluster.
+	// Engine is the erasure-coding engine in Go. It heals the cluster, and
+	// stores the blobs unless a gio-node does.
 	Engine *erasure.Engine
+	// Blobs stores object bytes across the cluster.
+	Blobs engine.Engine
 	// OnLayoutChange, when set, is called on the leader after SetLayout
 	// changes the layout.
 	OnLayoutChange func()
@@ -145,12 +152,20 @@ func Start(o Options) (*Node, error) {
 	}
 	var err error
 	if o.ShardStore != "" {
-		if n.shardURL, err = parseShardURL(o.ShardStore); err != nil {
+		var socket string
+		if n.shardURL, socket, err = parseShardURL(o.ShardStore); err != nil {
 			return nil, err
 		}
 		// Every shard goes through this client then, often twice.
 		t := n.client.Transport.(*http.Transport)
 		t.ReadBufferSize, t.WriteBufferSize = 64<<10, 64<<10
+		if socket != "" {
+			t = t.Clone()
+			t.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socket)
+			}
+			n.local = &http.Client{Transport: t}
+		}
 		if err := n.checkShardStore(); err != nil {
 			return nil, err
 		}
@@ -197,6 +212,12 @@ func Start(o Options) (*Node, error) {
 		conf.SnapshotInterval = 200 * time.Millisecond
 	}
 	n.Engine = &erasure.Engine{T: n, P: n, Data: o.Config.Data, Parity: o.Config.Parity}
+	n.Blobs = n.Engine
+	if o.ShardStore != "" {
+		if n.Blobs, err = newRustEngine(n); err != nil {
+			return nil, err
+		}
+	}
 	n.api = n.apiHandler()
 	n.store.SetReplicator(n)
 	if n.raft, err = raft.NewRaft(conf, &fsm{n: n}, n.logs, n.logs, snaps, n.trans); err != nil {
@@ -339,6 +360,29 @@ func (n *Node) nodeURL(id string) string {
 		return ""
 	}
 	return s.URL
+}
+
+// shardsURL is where a node's shards can be reached without a hop through its
+// Go process, or "". The cluster file counts too, so that it is enough to add
+// the address there and restart.
+func (n *Node) shardsURL(id string) string {
+	if s, ok := n.spec4(id); ok && s.Shards != "" {
+		return s.Shards
+	}
+	for _, s := range n.cfg.Nodes {
+		if s.ID == id {
+			return s.Shards
+		}
+	}
+	return ""
+}
+
+// shardClient reaches this node's own shard store.
+func (n *Node) shardClient() *http.Client {
+	if n.local != nil {
+		return n.local
+	}
+	return n.client
 }
 
 // Members returns the replicated member list. Before the first leader

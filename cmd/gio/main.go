@@ -99,10 +99,11 @@ func runServer(args []string) error {
 	nodeRaft := fs.String("node-raft", "", "raft host:port of a node joining a cluster that is not in the cluster file")
 	nodeURL := fs.String("node-url", "", "S3 URL of a node joining a cluster that is not in the cluster file")
 	nodeConsole := fs.String("node-console", "", "console URL of a node joining a cluster that is not in the cluster file")
+	nodeShards := fs.String("node-shards", "", "URL at which other nodes reach the gio-node of a node joining a cluster that is not in the cluster file")
 	raftBind := fs.String("raft-bind", "", "address the Raft transport listens on; defaults to the node's raft address")
 	healEvery := fs.Duration("heal-interval", time.Hour, "how often the cluster leader checks and repairs every object's shards")
 	scrubEvery := fs.Duration("scrub-interval", 24*time.Hour, "how often each node verifies its shards' checksums; 0 disables")
-	shardStore := fs.String("shard-store", "", "URL of the gio-node process that keeps this cluster node's shards, such as http://127.0.0.1:9600; default keeps them in this process")
+	shardStore := fs.String("shard-store", "", "gio-node process that keeps this cluster node's shards and codes its blobs: http://127.0.0.1:9600 or unix:/path/to/socket; default does both in this process")
 	engineAddr := fs.String("engine", "", "blob engine in another process: http://host:port or unix:/path/to/socket; default stores blobs under the data directory")
 	engineSecret := fs.String("engine-secret-file", os.Getenv("GIO_ENGINE_SECRET_FILE"), "file with the secret shared with the blob engine (env GIO_ENGINE_SECRET_FILE)")
 	verbose := fs.Bool("v", false, "log every request")
@@ -163,7 +164,7 @@ func runServer(args []string) error {
 		}
 		var spec *cluster.NodeSpec
 		if *nodeRaft != "" || *nodeURL != "" {
-			spec = &cluster.NodeSpec{ID: *nodeID, Raft: *nodeRaft, URL: *nodeURL, Console: *nodeConsole}
+			spec = &cluster.NodeSpec{ID: *nodeID, Raft: *nodeRaft, URL: *nodeURL, Console: *nodeConsole, Shards: *nodeShards}
 		}
 		scrub := *scrubEvery
 		if scrub == 0 {
@@ -177,7 +178,7 @@ func runServer(args []string) error {
 			return err
 		}
 		defer node.Close()
-		eng = node.Engine
+		eng = node.Blobs
 		logger.Info("cluster node started", "node", *nodeID, "data", cfg.Data, "parity", cfg.Parity)
 	} else {
 		eng, err = openEngine(*engineAddr, *engineSecret, filepath.Join(*dataDir, "engine"))
@@ -369,6 +370,7 @@ func runCluster(args []string) error {
 	raftAddr := fs.String("raft", "", "raft host:port of the node to add")
 	url := fs.String("url", "", "S3 URL of the node to add")
 	consoleURL := fs.String("console", "", "console URL of the node to add")
+	shardsURL := fs.String("shards", "", "URL at which other nodes reach the gio-node of the node to add, if it has one")
 	data := fs.Int("data", 0, "data shards per stripe (layout)")
 	parity := fs.Int("parity", -1, "parity shards per stripe (layout)")
 	fs.Parse(args[1:])
@@ -385,7 +387,7 @@ func runCluster(args []string) error {
 	case "status":
 		out, err = a.Status()
 	case "add":
-		out, err = a.Add(cluster.NodeSpec{ID: *id, Raft: *raftAddr, URL: *url, Console: *consoleURL})
+		out, err = a.Add(cluster.NodeSpec{ID: *id, Raft: *raftAddr, URL: *url, Console: *consoleURL, Shards: *shardsURL})
 	case "remove":
 		out, err = a.Remove(*id)
 	case "heal":

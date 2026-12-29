@@ -14,8 +14,9 @@
 #   ROUNDS=20 scripts/crash-test.sh
 #   SIDECAR=1 scripts/crash-test.sh  # needs cargo too
 #
-# With SIDECAR=1 the server is a cluster of one node, whose shards gio-node
-# keeps. In odd rounds only gio-node is killed, in even ones both.
+# With SIDECAR=1 the server is a cluster of one node, whose blobs gio-node
+# stores; with SIDECAR=single it is no cluster, and gio-node is its --engine. In
+# odd rounds only gio-node is killed, in even ones both.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -45,18 +46,25 @@ go build -o "$work/gio" "$root/cmd/gio"
 more=()
 if [ -n "${SIDECAR:-}" ]; then
   (cd "$root/rust" && cargo build --release --locked --quiet -p gio-node)
+fi
+if [ "${SIDECAR:-}" = single ]; then
+  head -c 32 /dev/urandom | base64 > "$work/secret"
+  keeps=(--blobs "$work/data/engine" --secret-file "$work/secret")
+  more=(--engine "unix:$work/node.sock" --engine-secret-file "$work/secret")
+elif [ -n "${SIDECAR:-}" ]; then
   head -c 32 /dev/urandom | base64 > "$work/master.key"
   cat > "$work/cluster.json" <<EOF
 {"secret": "$(head -c 32 /dev/urandom | base64)", "data": 1, "parity": 0,
  "nodes": [{"id": "n1", "raft": "127.0.0.1:$((port + 1))", "url": "$url"}]}
 EOF
+  keeps=(--data "$work/data/cluster" --cluster "$work/cluster.json")
   more=(--cluster "$work/cluster.json" --node-id n1 --master-key-file "$work/master.key"
     --shard-store "http://127.0.0.1:$((port + 2))")
 fi
 start_sidecar() {
   [ -n "${SIDECAR:-}" ] || return 0
-  "$root/rust/target/release/gio-node" --data "$work/data/cluster" --addr "127.0.0.1:$((port + 2))" \
-    --cluster "$work/cluster.json" >> "$work/gio.log" 2>&1 &
+  "$root/rust/target/release/gio-node" "${keeps[@]}" --addr "127.0.0.1:$((port + 2)),unix:$work/node.sock" \
+    >> "$work/gio.log" 2>&1 &
   sidecar=$!
   for _ in $(seq 100); do
     curl -s -o /dev/null "http://127.0.0.1:$((port + 2))/" && return

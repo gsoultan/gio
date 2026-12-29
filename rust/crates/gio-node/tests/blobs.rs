@@ -228,6 +228,10 @@ fn restarted_and_lost_nodes() {
         for id in &ids[..6] {
             put(&mut client, *id, &content).await;
         }
+        // A node still knows the others after a restart.
+        nodes[0].restart();
+        client = nodes[0].connect().await;
+        assert_eq!(client.send("HEAD", &path(ids[0]), "", &mut Vec::new()).await, 200);
         // Everyone else restarts: the connections are dead, and nobody says so.
         for node in &mut nodes[1..] {
             node.restart();

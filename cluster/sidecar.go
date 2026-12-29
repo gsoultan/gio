@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,15 +18,24 @@ import (
 // listing included.
 const shardPrefix = "/_gio/v1/shard"
 
-func parseShardURL(s string) (string, error) {
+// parseShardURL reads the address of a gio-node: http://host:port, or
+// unix:/path/to/socket for one on this machine. It returns the URL to use, and
+// the socket if it is one.
+func parseShardURL(s string) (base, socket string, err error) {
+	if path, ok := strings.CutPrefix(s, "unix:"); ok {
+		if path == "" {
+			return "", "", errors.New("cluster: shard store: the path of the socket is missing")
+		}
+		return "http://gio-node", path, nil
+	}
 	u, err := url.Parse(s)
 	if err != nil {
-		return "", fmt.Errorf("cluster: shard store: %w", err)
+		return "", "", fmt.Errorf("cluster: shard store: %w", err)
 	}
 	if u.Scheme != "http" || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("cluster: shard store %q is not of the form http://host:port", s)
+		return "", "", fmt.Errorf("cluster: shard store %q is neither http://host:port nor unix:/path", s)
 	}
-	return "http://" + u.Host, nil
+	return "http://" + u.Host, "", nil
 }
 
 // checkShardStore asks the shard store process for a blob that cannot exist,
@@ -36,7 +46,7 @@ func (n *Node) checkShardStore() error {
 	defer cancel()
 	resp, err := n.do(ctx, n.self, http.MethodGet, shardPath(engine.BlobID{}, -1), nil, nil)
 	if err != nil {
-		n.log.Warn("the shard store does not answer yet", "url", n.shardURL, "err", err)
+		n.log.Warn("the shard store does not answer yet", "addr", n.opts.ShardStore, "err", err)
 		return nil
 	}
 	resp.Body.Close()
@@ -44,9 +54,9 @@ func (n *Node) checkShardStore() error {
 	case http.StatusOK:
 		return nil
 	case http.StatusForbidden:
-		return errors.New("cluster: the shard store at " + n.shardURL + " has another cluster secret")
+		return errors.New("cluster: the shard store at " + n.opts.ShardStore + " has another cluster secret")
 	}
-	return fmt.Errorf("cluster: no shard store at %s: %s", n.shardURL, resp.Status)
+	return fmt.Errorf("cluster: no shard store at %s: %s", n.opts.ShardStore, resp.Status)
 }
 
 // shardProxy passes other nodes' shard requests on to the shard store process.
@@ -55,7 +65,7 @@ func (n *Node) shardProxy() http.Handler {
 	target, _ := url.Parse(n.shardURL) // parseShardURL made it
 	return &httputil.ReverseProxy{
 		Rewrite:    func(pr *httputil.ProxyRequest) { pr.SetURL(target) },
-		Transport:  n.client.Transport,
+		Transport:  n.shardClient().Transport,
 		BufferPool: &proxyBuffers{},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() == nil {

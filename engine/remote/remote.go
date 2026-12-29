@@ -5,7 +5,9 @@
 package remote
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -67,6 +69,31 @@ func New(addr, secret string) (*Client, error) {
 	return c, nil
 }
 
+// ErrMembersUnknown means that a cluster's engine has not been told yet which
+// nodes there are; see [Client.SetMembers].
+var ErrMembersUnknown = errors.New("remote engine: the nodes of the cluster are not known to it")
+
+// SetMembers tells a cluster's engine which nodes there are. Every call after
+// this one uses them.
+func (c *Client) SetMembers(ctx context.Context, list []byte) error {
+	// The path is signed, and so is the body with its hash there.
+	path := fmt.Sprintf("%s%x", MembersPrefix, sha256.Sum256(list))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.base+path, bytes.NewReader(list))
+	if err != nil {
+		return err
+	}
+	nodeauth.SignRequest(c.secret, req)
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		return responseError(resp)
+	}
+	resp.Body.Close()
+	return nil
+}
+
 func (c *Client) do(ctx context.Context, method string, id engine.BlobID, body io.Reader, rng string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, method, c.base+Prefix+id.String(), body)
 	if err != nil {
@@ -83,8 +110,11 @@ func (c *Client) do(ctx context.Context, method string, id engine.BlobID, body i
 func responseError(resp *http.Response) error {
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 	resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound && resp.Header.Get(errorHeader) == errNotFound {
+	switch code := resp.Header.Get(errorHeader); {
+	case resp.StatusCode == http.StatusNotFound && code == errNotFound:
 		return engine.ErrNotFound
+	case resp.StatusCode == http.StatusServiceUnavailable && code == errMembersUnknown:
+		return ErrMembersUnknown
 	}
 	return fmt.Errorf("remote engine: %s: %s", resp.Status, strings.TrimSpace(string(msg)))
 }

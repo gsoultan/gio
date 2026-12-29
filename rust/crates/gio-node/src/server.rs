@@ -123,7 +123,7 @@ pub fn serve(
     let opened = match &options.data {
         Data::Cluster(dir) => {
             let shared = Shared::open(dir, options.store, store_metrics).map_err(|err| named(dir, err))?;
-            Opened::Cluster(shared, Arc::default())
+            Opened::Cluster(shared, Arc::new(Current::open(dir)))
         }
         Data::Single(dir) => {
             Opened::Single(SharedFiles::open(dir, options.store).map_err(|err| named(dir, err))?)
