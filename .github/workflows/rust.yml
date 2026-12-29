@@ -60,8 +60,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
-      # gio-store and gio-node talk to the kernel, which Miri does not emulate.
-      - run: cargo +nightly miri test --workspace --exclude gio-store --exclude gio-node --locked --lib --tests --target ${{ matrix.target }}
+      # These talk to the kernel, which Miri does not emulate, and have no unsafe
+      # code of their own.
+      - run: cargo +nightly miri test --workspace --exclude gio-store --exclude gio-erasure --exclude gio-node --locked --lib --tests --target ${{ matrix.target }}
         env:
           MIRIFLAGS: -Zmiri-symbolic-alignment-check -Zmiri-strict-provenance -Zmiri-disable-isolation
 

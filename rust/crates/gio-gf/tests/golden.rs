@@ -34,6 +34,7 @@ fn blocks(file: &[u8], block: usize, data: u8) -> impl Iterator<Item = &[u8]> {
 /// The Go engine's parity, and its data from what is left when any shards that
 /// may be lost are.
 #[test]
+#[cfg_attr(miri, ignore = "takes hours there; any_layout_survives_any_loss runs the same code")]
 fn golden_blobs_are_rebuilt_from_any_shards() {
     let (mut rebuilt, mut decoder) = (0, Decoder::new());
     for blob in golden().iter().filter(|blob| !blob.shards.is_empty() && blob.data > 1) {

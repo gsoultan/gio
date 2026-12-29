@@ -40,7 +40,7 @@ builds.
     GIO_NODE=$PWD/target/release/gio-node go test -C .. ./cluster   # Go and Rust together
     ../scripts/bench-shards.sh                                      # the shard stores compared
     ci/check-deps.sh && ci/no-panic.sh
-    cargo +nightly miri test --workspace --exclude gio-store --exclude gio-node --lib --tests   # MIRIFLAGS=-Zmiri-disable-isolation
+    cargo +nightly miri test --workspace --exclude gio-store --exclude gio-erasure --exclude gio-node --lib --tests   # MIRIFLAGS=-Zmiri-disable-isolation
     cd fuzz && cargo +nightly fuzz run decode
 
 A failed property test prints a seed; `GIO_PROP_SEED=<seed>` runs that input
