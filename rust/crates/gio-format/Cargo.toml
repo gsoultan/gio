@@ -1,0 +1,22 @@
+[package]
+name = "gio-format"
+description = "The shard file, and the paths, listings and signatures nodes exchange"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+gio-crypto.workspace = true
+gio-types.workspace = true
+
+[dev-dependencies]
+gio-test.workspace = true
+
+[[bench]]
+name = "format"
+harness = false
+
+[lints]
+workspace = true

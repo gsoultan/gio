@@ -26,13 +26,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "gio-format"
+version = "0.1.0"
+dependencies = [
+ "gio-crypto",
+ "gio-test",
+ "gio-types",
+]
+
+[[package]]
 name = "gio-no-panic"
 version = "0.1.0"
 dependencies = [
  "gio-codec",
  "gio-crypto",
+ "gio-format",
  "gio-obs",
  "gio-types",
+]
+
+[[package]]
+name = "gio-node"
+version = "0.1.0"
+dependencies = [
+ "gio-crypto",
+ "gio-format",
+ "gio-obs",
+ "gio-store",
+ "gio-test",
+ "gio-types",
+ "kinetio",
+ "kinetio-http",
 ]
 
 [[package]]
@@ -40,6 +64,18 @@ name = "gio-obs"
 version = "0.1.0"
 dependencies = [
  "gio-test",
+]
+
+[[package]]
+name = "gio-store"
+version = "0.1.0"
+dependencies = [
+ "gio-crypto",
+ "gio-format",
+ "gio-obs",
+ "gio-test",
+ "gio-types",
+ "kinetio",
 ]
 
 [[package]]
@@ -53,3 +89,100 @@ dependencies = [
 [[package]]
 name = "gio-types"
 version = "0.1.0"
+
+[[package]]
+name = "kinetio"
+version = "0.3.4"
+source = "git+https://github.com/gsoultan/kinetio?rev=dc3e109343fdb341d9af71a86a653b1d714b03b4#dc3e109343fdb341d9af71a86a653b1d714b03b4"
+dependencies = [
+ "kinetio-macros",
+]
+
+[[package]]
+name = "kinetio-http"
+version = "0.2.5"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
+dependencies = [
+ "kinetio-http-codec",
+ "kinetio-http-compress",
+ "kinetio-http-core",
+ "kinetio-http-grpc",
+ "kinetio-http-io",
+ "kinetio-http-json",
+ "kinetio-http-macros",
+ "kinetio-http-protobuf",
+ "kinetio-http-service",
+]
+
+[[package]]
+name = "kinetio-http-codec"
+version = "0.2.5"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
+dependencies = [
+ "kinetio-http-core",
+]
+
+[[package]]
+name = "kinetio-http-compress"
+version = "0.2.5"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
+
+[[package]]
+name = "kinetio-http-core"
+version = "0.2.5"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
+
+[[package]]
+name = "kinetio-http-grpc"
+version = "0.2.5"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
+dependencies = [
+ "kinetio-http-compress",
+ "kinetio-http-core",
+ "kinetio-http-io",
+ "kinetio-http-protobuf",
+ "kinetio-http-service",
+]
+
+[[package]]
+name = "kinetio-http-io"
+version = "0.2.5"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
+dependencies = [
+ "kinetio",
+ "kinetio-http-codec",
+ "kinetio-http-compress",
+ "kinetio-http-core",
+ "kinetio-http-service",
+]
+
+[[package]]
+name = "kinetio-http-json"
+version = "0.2.5"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
+
+[[package]]
+name = "kinetio-http-macros"
+version = "0.2.5"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
+
+[[package]]
+name = "kinetio-http-protobuf"
+version = "0.2.5"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
+dependencies = [
+ "kinetio-http-json",
+]
+
+[[package]]
+name = "kinetio-http-service"
+version = "0.2.5"
+source = "git+https://github.com/gsoultan/kinetio-http?rev=a8dd8054fd3cd2d9e6cd827447a994b7872315eb#a8dd8054fd3cd2d9e6cd827447a994b7872315eb"
+dependencies = [
+ "kinetio-http-core",
+]
+
+[[package]]
+name = "kinetio-macros"
+version = "0.3.4"
+source = "git+https://github.com/gsoultan/kinetio?rev=dc3e109343fdb341d9af71a86a653b1d714b03b4#dc3e109343fdb341d9af71a86a653b1d714b03b4"

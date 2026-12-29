@@ -15,7 +15,7 @@ RUSTFLAGS="--emit=asm" CARGO_PROFILE_RELEASE_LTO=off \
 mapfile -t files < <(find "$out" -name 'gio_*.s')
 
 # Guard against checking nothing: each crate's file must hold code we know.
-for name in gio_no_panic.*signature gio_crypto.*Sha256 gio_types.*BlobId gio_codec.*read_record gio_obs.*Logger; do
+for name in gio_no_panic.*signature gio_crypto.*Sha256 gio_types.*BlobId gio_codec.*read_record gio_format.*Verifier gio_obs.*Logger; do
   if ! grep -qE "^_?_R?.*${name}.*:" "${files[@]}"; then
     echo "no code matches $name, so this proves nothing" >&2
     exit 1

@@ -59,6 +59,7 @@ client := s3.New(s3.Options{
 | `--node-id` | | This node's id in the cluster file |
 | `--heal-interval` | `1h` | How often the cluster leader checks every object's shards |
 | `--scrub-interval` | `24h` | How often each node verifies its shard checksums; `0` disables |
+| `--shard-store` | none | URL of the [`gio-node`](#cluster) process that keeps this cluster node's shards |
 | `--tls-cert`, `--tls-key` | | Serve HTTPS, for the S3 API, the console and metrics |
 | `--engine` | | Blob engine in another process, `http://host:port` or `unix:/path/to/socket`; by default blobs are stored under `--data` |
 | `--engine-secret-file` | | File with the secret shared with that engine. Also `GIO_ENGINE_SECRET_FILE` |
@@ -303,6 +304,16 @@ Every node needs the same root keys and master key. Clients can talk to any node
 - **Healing.** The leader checks every object's shards every `--heal-interval` and after membership changes. It rebuilds missing or corrupt shards, moves shards to where they belong after nodes are added or removed, and deletes shards nothing references. Each node verifies its own shards' checksums every `--scrub-interval` and sets corrupt ones aside for the healer.
 - Internal traffic between nodes is signed with the cluster secret, and the Raft transport authenticates connections with it. Use TLS (`--tls-cert`) or a private network between nodes, because shard data is sent in the clear otherwise.
 
+A node can keep its shards in `gio-node`, the shard store written in Rust, instead of in the Go process. The files are the same, so a node can switch in either direction with a restart, and a cluster may mix both:
+
+```sh
+(cd rust && cargo build --release -p gio-node)
+rust/target/release/gio-node --cluster cluster.json --data /srv/gio/cluster --addr 127.0.0.1:9600
+gio server --cluster cluster.json --node-id n1 --data /srv/gio --shard-store http://127.0.0.1:9600 ...
+```
+
+`gio-node` then also verifies the checksums, and has its own `--scrub-interval`, `--scrub-rate` and `--metrics-addr`. Never run a node without `--shard-store` while `gio-node` uses its directory. It is new and does not make a whole cluster faster yet; [bench/README.md](bench/README.md) has the numbers.
+
 Administer the cluster from any node:
 
 ```sh
@@ -370,13 +381,13 @@ In a cluster, `meta` sends each write transaction through Raft: the leader recor
 
 gio is being ported to Rust one layer at a time, starting with the storage engine. The Rust code is in [rust/](rust/README.md) and uses no third-party crates. The aims are lower memory use, higher throughput, no allocation while serving a request, and no panics.
 
-The server you build today is still the Go one. No Rust code serves requests yet.
+The server you build today is still the Go one. A cluster node can [keep its shards in Rust](#cluster) with `--shard-store`; everything else is Go.
 
 | Step | State |
 | --- | --- |
 | Foundations: hashes, record formats, logs and metrics in Rust, engine tests shared by Go and Rust, the [blob API](docs/blob-api.md), the [Go baseline](bench/README.md) | done |
-| Shard store | next |
-| Erasure coding, and the engine behind the blob API | planned |
+| Shard store: `gio-node` keeps a cluster node's shards, in the same files as Go | done |
+| Erasure coding, and the engine behind the blob API | next |
 | Healing, scrubbing and rebalancing | planned |
 | Metadata store and Raft | planned |
 | S3 API and console | to be decided after the metadata store |
@@ -391,6 +402,8 @@ scripts/smoke-awscli.sh             # aws CLI against a running server (see the 
 scripts/s3-tests.sh                 # Ceph s3-tests conformance suite, writes s3-tests-report.txt
 scripts/cluster-test.sh             # three-node cluster: kill -9 nodes, change the layout, check no data is lost
 scripts/crash-test.sh               # kill -9 a server during writes, check every object reads back
+MIXED=1 scripts/cluster-test.sh     # the same with four nodes, two of them on gio-node (needs cargo)
+SIDECAR=1 scripts/crash-test.sh     # the same with the shards in gio-node
 scripts/bench.sh                    # throughput, latency, memory and processor time (bench/README.md)
 ```
 

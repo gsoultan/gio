@@ -9,6 +9,11 @@
 # including the objects written while the first node was down.
 #
 #   scripts/cluster-test.sh            # needs go, aws, curl
+#   MIXED=1 scripts/cluster-test.sh    # needs cargo too
+#
+# With MIXED=1 there are four nodes, and nodes 2 and 4 keep their shards in
+# gio-node, the shard store written in Rust. The two nodes that are killed
+# follow each other, so one of each kind is lost and healed.
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -29,23 +34,37 @@ printf '[default]\ns3 =\n    signature_version = s3v4\n' > "$work/aws.cfg"
 export AWS_CONFIG_FILE="$work/aws.cfg"
 
 go build -o "$work/gio" "$root/cmd/gio"
+count=3
+if [ -n "${MIXED:-}" ]; then
+  count=4
+  (cd "$root/rust" && cargo build --release --locked --quiet -p gio-node)
+fi
+in_rust() { [ -n "${MIXED:-}" ] && [ $(($1 % 2)) = 0 ]; }
 head -c 32 /dev/urandom | base64 > "$work/master.key"
 cat > "$work/cluster.json" <<EOF
 {"secret": "$(head -c 32 /dev/urandom | base64)",
  "data": 2, "parity": 1,
- "nodes": [
-  {"id": "n1", "raft": "127.0.0.1:$((base+11))", "url": "http://127.0.0.1:$((base+1))"},
-  {"id": "n2", "raft": "127.0.0.1:$((base+12))", "url": "http://127.0.0.1:$((base+2))"},
-  {"id": "n3", "raft": "127.0.0.1:$((base+13))", "url": "http://127.0.0.1:$((base+3))"}
+ "nodes": [$(for i in $(seq $count); do
+  [ "$i" = 1 ] || printf ','
+  printf '\n  {"id": "n%d", "raft": "127.0.0.1:%d", "url": "http://127.0.0.1:%d"}' "$i" $((base+10+i)) $((base+i))
+ done)
  ]}
 EOF
 
-declare -A pid
+declare -A pid sidecar
 start() {
-  local i=$1
+  local i=$1 shards=()
+  if in_rust "$i"; then
+    local port=$((base+20+i))
+    "$root/rust/target/release/gio-node" --data "$work/d$i/cluster" --addr "127.0.0.1:$port" \
+      --cluster "$work/cluster.json" --cores 1 >> "$work/n$i.log" 2>&1 &
+    sidecar[$i]=$!
+    pids+=("$!")
+    shards=(--shard-store "http://127.0.0.1:$port")
+  fi
   "$work/gio" server --data "$work/d$i" --addr "127.0.0.1:$((base+i))" --console-addr "" \
     --cluster "$work/cluster.json" --node-id "n$i" --access-key $ak --secret-key $sk \
-    --master-key-file "$work/master.key" --heal-interval 1h >> "$work/n$i.log" 2>&1 &
+    --master-key-file "$work/master.key" --heal-interval 1h ${shards[@]+"${shards[@]}"} >> "$work/n$i.log" 2>&1 &
   pid[$i]=$!
   pids+=("$!")
 }
@@ -56,7 +75,7 @@ dead=()
 # leader prints the number of the node that says it is the leader.
 leader() {
   for _ in $(seq 150); do
-    for i in 1 2 3; do
+    for i in $(seq $count); do
       [[ " ${dead[*]:-} " == *" $i "* ]] && continue
       if status "$i" 2>/dev/null | grep -q '"state": "Leader"'; then echo "$i"; return; fi
     done
@@ -64,7 +83,14 @@ leader() {
   done
   echo "no leader" >&2; exit 1
 }
-kill_node() { kill -9 "${pid[$1]}"; wait "${pid[$1]}" 2>/dev/null || true; dead+=("$1"); }
+kill_node() {
+  local p
+  for p in "${pid[$1]}" ${sidecar[$1]:-}; do
+    kill -9 "$p"
+    wait "$p" 2>/dev/null || true
+  done
+  dead+=("$1")
+}
 revive() {
   local keep=()
   for d in "${dead[@]:-}"; do [ "$d" != "$1" ] && [ -n "$d" ] && keep+=("$d"); done
@@ -80,7 +106,7 @@ check_all() { # node, list of keys
   done
 }
 
-for i in 1 2 3; do start "$i"; done
+for i in $(seq $count); do start "$i"; done
 step "cluster up, leader is n$(leader)"
 
 mkdir -p "$work/src"
@@ -91,7 +117,7 @@ for i in $(seq 1 20); do echo "file $i" > "$work/src/f$i.txt"; done
 keys=(tiny.bin mid.bin big.bin $(for i in $(seq 1 20); do echo f$i.txt; done))
 
 step "write through a follower (forwarded to the leader)"
-l=$(leader); f=$(( l % 3 + 1 ))
+l=$(leader); f=$(( l % count + 1 ))
 s3 "$f" s3 mb s3://gate
 for k in "${keys[@]}"; do s3 "$f" s3 cp --only-show-errors "$work/src/$k" "s3://gate/$k"; done
 check_all "$l" "${keys[@]}"
@@ -100,7 +126,7 @@ step "kill -9 the leader n$l"
 kill_node "$l"
 nl=$(leader)
 echo "new leader n$nl"
-survivor=$(( l % 3 + 1 ))
+survivor=$(( l % count + 1 ))
 check_all "$survivor" "${keys[@]}"
 
 step "writes continue with a node down"
@@ -129,8 +155,8 @@ echo "$rep" | sed -n '/lastHeal/,/}/p'
 ls "$work/d$l/cluster/shards"/*/ | grep -c . | xargs echo "shards on n$l:"
 
 step "kill -9 a different node"
-other=$(( l % 3 + 1 ))
-if [ "$other" = "$l" ]; then other=$(( other % 3 + 1 )); fi
+other=$(( l % count + 1 ))
+if [ "$other" = "$l" ]; then other=$(( other % count + 1 )); fi
 kill_node "$other"
 leader > /dev/null
 reader=$l

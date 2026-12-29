@@ -11,6 +11,9 @@ use std::time::Duration;
 
 use gio_codec::{Reader, begin_record, read_record};
 use gio_crypto::{HmacKey, Md5, Sha256, equal};
+use gio_format::range::Range;
+use gio_format::route::Route;
+use gio_format::{Entry, ShardName, Tail, Verifier, auth, range, route};
 use gio_obs::log::{Level, Logger};
 use gio_obs::metrics::{Counter, Gauge, Histogram};
 use gio_types::{BlobId, BlobInfo, hex};
@@ -75,4 +78,25 @@ pub fn observe(counter: &Counter, gauge: &Gauge, histogram: &Histogram, time: Du
 /// Logs a request.
 pub fn log(path: &str, bytes: u64) {
     let _ = Logger::stderr(Level::Info).info("request").field("path", path).field("bytes", bytes);
+}
+
+/// Reads, checks and writes everything about a shard but its bytes.
+pub fn shard(bytes: &[u8], path: &str, header: Option<&str>) -> Option<(Entry, Range)> {
+    let mut tail = Tail::new();
+    tail.push(bytes);
+    let footer = tail.footer(0).ok()?;
+    let mut verifier = Verifier::new(footer);
+    verifier.push(bytes).ok()?;
+    verifier.finish().ok()?;
+    let Route::Shard(blob, index) = route::parse(path) else { return None };
+    let name = ShardName { blob, index, total: footer.shards() };
+    let name = ShardName::parse(name.file_name().as_bytes()).filter(|other| *other == name)?;
+    let entry = Entry { name, size: footer.chunk_offset(footer.blocks())?, modified: 0 };
+    let known = name.path().as_str().len().checked_add(entry.line().as_bytes().len())?;
+    Some((entry, range::parse(header, known as u64)))
+}
+
+/// Signs a request and checks the signature on another.
+pub fn authenticate(key: &HmacKey, path: &str, value: &str, now: u64) -> bool {
+    auth::verify(key, "GET", path, value, now) && auth::sign(key, "PUT", path, now).as_str() != value
 }

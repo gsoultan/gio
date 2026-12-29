@@ -60,7 +60,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
-      - run: cargo +nightly miri test --workspace --locked --lib --tests --target ${{ matrix.target }}
+      # gio-store and gio-node talk to the kernel, which Miri does not emulate.
+      - run: cargo +nightly miri test --workspace --exclude gio-store --exclude gio-node --locked --lib --tests --target ${{ matrix.target }}
         env:
           MIRIFLAGS: -Zmiri-symbolic-alignment-check -Zmiri-strict-provenance -Zmiri-disable-isolation
 
@@ -69,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [decode, text, hash]
+        target: [decode, text, hash, shard]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

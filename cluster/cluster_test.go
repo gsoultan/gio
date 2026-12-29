@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -37,6 +38,8 @@ type tnode struct {
 	srv   *s3api.Server
 	http  *http.Server
 	ln    net.Listener
+	// sidecar is the gio-node process with the node's shards, if any.
+	sidecar *exec.Cmd
 }
 
 type tcluster struct {
@@ -83,6 +86,23 @@ func newCluster(t *testing.T, n int) *tcluster {
 	return c
 }
 
+// startSidecar starts gio-node, the shard store in Rust, for every second node
+// if GIO_NODE names its binary. Every test here then runs on a mixed cluster.
+func (c *tcluster) startSidecar(id string) string {
+	bin := os.Getenv("GIO_NODE")
+	if bin == "" || (id[len(id)-1]-'0')%2 != 0 {
+		return ""
+	}
+	tn := c.nodes[id]
+	secret := filepath.Join(tn.dir, "secret")
+	if err := os.WriteFile(secret, []byte(c.cfg.Secret), 0o600); err != nil {
+		c.t.Fatal(err)
+	}
+	url, cmd := cluster.StartGioNode(c.t, bin, filepath.Join(tn.dir, "cluster"), secret)
+	tn.sidecar = cmd
+	return url
+}
+
 func (c *tcluster) start(id string, spec *cluster.NodeSpec) {
 	t := c.t
 	tn := c.nodes[id]
@@ -91,7 +111,7 @@ func (c *tcluster) start(id string, spec *cluster.NodeSpec) {
 		t.Fatal(err)
 	}
 	node, err := cluster.Start(cluster.Options{Config: c.cfg, Self: id, Spec: spec, DataDir: tn.dir, Store: store,
-		Logger: logger(), NoSync: true, FastRaft: true, HealInterval: time.Hour, ScrubInterval: -1, GCGrace: time.Nanosecond})
+		Logger: logger(), NoSync: true, FastRaft: true, HealInterval: time.Hour, ScrubInterval: -1, GCGrace: time.Nanosecond, ShardStore: c.startSidecar(id)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +139,11 @@ func (c *tcluster) stop(id string) {
 	tn.node.Close()
 	tn.store.Close()
 	tn.node = nil
+	if tn.sidecar != nil {
+		tn.sidecar.Process.Kill()
+		tn.sidecar.Wait()
+		tn.sidecar = nil
+	}
 }
 
 func (c *tcluster) waitLeader() string {

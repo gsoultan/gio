@@ -104,3 +104,30 @@ jobs:
           go-version-file: go.mod
       - name: crash test
         run: ROUNDS=12 scripts/crash-test.sh
+
+  rust-shard-store:
+    # Phase 1 exit gate of the move to Rust: Go and Rust read each other's
+    # shards, a cluster with half its nodes on gio-node loses a node (twice)
+    # and no data, and neither does a kill -9 during writes.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: cluster tests
+            run: GIO_NODE="$PWD/rust/target/release/gio-node" go test -race -count=1 -v ./cluster
+          - name: mixed cluster test
+            run: MIXED=1 KEEP=1 scripts/cluster-test.sh
+          - name: crash test
+            run: SIDECAR=1 ROUNDS=12 scripts/crash-test.sh
+    name: rust shard store (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release --locked -p gio-node
+        working-directory: rust
+      - name: ${{ matrix.name }}
+        run: ${{ matrix.run }}
