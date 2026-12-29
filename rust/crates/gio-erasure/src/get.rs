@@ -6,7 +6,7 @@ use gio_format::{CRC, FOOTER, Footer};
 use gio_types::{BlobId, BlobInfo, Error};
 use kinetio::sync::SemaphorePermit;
 
-use crate::buffers::Lent;
+use crate::buffers::{Buffers, Lent};
 use crate::each::each;
 use crate::engine::order;
 use crate::{Cluster, Engine, Layout, Source, Transport};
@@ -46,11 +46,10 @@ pub(crate) struct Place<S> {
     pub(crate) memory: Memory,
 }
 
-#[derive(Default)]
 pub(crate) struct Memory {
-    shard: Vec<u8>,
+    pub(crate) shard: Vec<u8>,
     /// Bytes that came with the ones before them.
-    early: Vec<u8>,
+    pub(crate) early: Vec<u8>,
 }
 
 /// A stored blob, found and ready to be read.
@@ -256,7 +255,7 @@ impl<T: Transport> Blob<T> {
         let buffers = &mut *self.buffers;
         buffers.release();
         let mut add = |index, member| {
-            let memory = buffers.spare.pop().unwrap_or_default();
+            let memory = Buffers::<T>::memory(&mut buffers.shards, &mut buffers.spare);
             let place =
                 Place { index, member, open: None, failed: false, chosen: None, loaded: false, memory };
             buffers.places.push(place);
@@ -450,7 +449,9 @@ impl<S: Source> Place<S> {
         let more = block < open.last;
         let need = if more { size.saturating_add(CRC) } else { size };
         shard.clear();
-        reserve(shard, need);
+        // As much as a shard needs that is being stored, which uses the same
+        // memory.
+        reserve(shard, size.saturating_add(CRC).saturating_add(FOOTER));
         shard.append(early);
         while shard.len() < need {
             if open.source.read(shard).await? == 0 {

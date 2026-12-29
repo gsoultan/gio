@@ -3,15 +3,15 @@
 # stdout: throughput, latency, memory and processor time.
 #
 #   scripts/bench.sh > results.jsonl        # needs go; Linux only
-#   DURATION=10s SETUPS="engine single cluster" scripts/bench.sh
+#   DURATION=10s SIZES=1MiB SETUPS="engine single cluster" scripts/bench.sh
 #
 # Setups:
 #   engine   a blob engine alone, over the blob API
 #   single   one S3 server that keeps its blobs in files
 #   cluster  six S3 servers with 4 data and 2 parity shards; all on one disk,
 #            so the numbers compare versions and do not predict a real cluster
-#   cluster-rust  the same, with every node's shards in gio-node, on one core
-#            each. Not among the defaults; needs cargo
+#   engine-rust, single-rust, cluster-rust  the same with gio-node as the engine.
+#            Not among the defaults; need cargo
 #
 # The load generator runs on the same machine and takes its share of the
 # processor. Compare only results from the same machine.
@@ -42,7 +42,7 @@ measure() { # label, then flags that name the target
   all="$(IFS=,; echo "${pids[*]}")"
   sleep 1
   "$work/bench" --label "$label" --pids "$all" --idle
-  "$work/bench" --label "$label" --pids "$all" --duration "$duration" "$@"
+  "$work/bench" --label "$label" --pids "$all" --duration "$duration" --sizes "${SIZES:-4KiB,1MiB,64MiB}" "$@"
   stop
   rm -rf "$work/data"
 }
@@ -52,8 +52,26 @@ wait_for() {
   exit 1
 }
 
+gio_node="$root/rust/target/release/gio-node"
+case " ${SETUPS:-} " in *-rust\ *) (cd "$root/rust" && cargo build --release --locked --quiet -p gio-node) ;; esac
+
 for setup in ${SETUPS:-engine single cluster}; do
   case "$setup" in
+    engine-rust)
+      "$gio_node" --blobs "$work/data" --addr "127.0.0.1:$base" --secret-file "$work/secret" 2> "$work/log" &
+      pids+=("$!")
+      wait_for "http://127.0.0.1:$base/"
+      measure engine-rust --engine "http://127.0.0.1:$base" --secret-file "$work/secret"
+      ;;
+    single-rust)
+      "$gio_node" --blobs "$work/data/engine" --addr "unix:$work/node.sock" --secret-file "$work/secret" 2> "$work/log-node" &
+      pids+=("$!")
+      "$work/gio" server --data "$work/data" --addr "127.0.0.1:$base" "${keys[@]}" \
+        --engine "unix:$work/node.sock" --engine-secret-file "$work/secret" 2> "$work/log" &
+      pids+=("$!")
+      wait_for "http://127.0.0.1:$base/"
+      measure single-rust --s3 "http://127.0.0.1:$base"
+      ;;
     engine)
       "$work/gio" engine --data "$work/data" --addr "127.0.0.1:$base" --secret-file "$work/secret" 2> "$work/log" &
       pids+=("$!")
@@ -69,25 +87,26 @@ for setup in ${SETUPS:-engine single cluster}; do
     cluster|cluster-rust)
       nodes=""
       for i in 1 2 3 4 5 6; do
-        nodes+="${nodes:+,}{\"id\":\"n$i\",\"raft\":\"127.0.0.1:$((base + 10 + i))\",\"url\":\"http://127.0.0.1:$((base + i))\"}"
+        shards=""
+        [ "$setup" = cluster ] || shards=",\"shards\":\"http://127.0.0.1:$((base + 20 + i))\""
+        nodes+="${nodes:+,}{\"id\":\"n$i\",\"raft\":\"127.0.0.1:$((base + 10 + i))\",\"url\":\"http://127.0.0.1:$((base + i))\"$shards}"
       done
       echo "{\"secret\":\"$(cat "$work/secret")\",\"data\":4,\"parity\":2,\"nodes\":[$nodes]}" > "$work/cluster.json"
       label=cluster-4+2
       if [ "$setup" = cluster-rust ]; then
         label=cluster-4+2-rust
-        (cd "$root/rust" && cargo build --release --locked --quiet -p gio-node)
         for i in 1 2 3 4 5 6; do
-          "$root/rust/target/release/gio-node" --data "$work/data/n$i/cluster" --addr "127.0.0.1:$((base + 20 + i))" \
-            --cluster "$work/cluster.json" --cores 1 2> "$work/log-shards$i" &
+          "$gio_node" --data "$work/data/n$i/cluster" --addr "127.0.0.1:$((base + 20 + i)),unix:$work/n$i.sock" \
+            --cluster "$work/cluster.json" 2> "$work/log-shards$i" &
           pids+=("$!")
           wait_for "http://127.0.0.1:$((base + 20 + i))/"
         done
       fi
       for i in 1 2 3 4 5 6; do
-        shards=()
-        [ "$setup" = cluster ] || shards=(--shard-store "http://127.0.0.1:$((base + 20 + i))")
+        flags=()
+        [ "$setup" = cluster ] || flags=(--shard-store "unix:$work/n$i.sock")
         "$work/gio" server --data "$work/data/n$i" --addr "127.0.0.1:$((base + i))" "${keys[@]}" \
-          --cluster "$work/cluster.json" --node-id "n$i" ${shards[@]+"${shards[@]}"} 2> "$work/log$i" &
+          --cluster "$work/cluster.json" --node-id "n$i" ${flags[@]+"${flags[@]}"} 2> "$work/log$i" &
         pids+=("$!")
       done
       leader=""

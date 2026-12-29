@@ -14,13 +14,15 @@ use crate::put::Slot;
 pub(crate) struct Buffers<T: Transport> {
     /// The nodes in the order of the blob's shards; see [`crate::rank`].
     pub(crate) order: Vec<(u64, usize)>,
-    /// Chunks on their way out, or shards that were computed.
+    /// Chunks on their way out, or shards that were computed. Places take the
+    /// memory for theirs from the end of this, so that writes and reads do not
+    /// each keep their own.
     pub(crate) shards: Vec<Vec<u8>>,
     pub(crate) sinks: Vec<Slot<T::Sink>>,
     /// Where a blob's shards are read.
     pub(crate) places: Vec<Place<T::Source>>,
-    /// The memory of places that are gone.
-    pub(crate) spare: Vec<Memory>,
+    /// The rest of the memory of places that are gone.
+    pub(crate) spare: Vec<Vec<u8>>,
     /// What each node says it has.
     pub(crate) found: Vec<Option<Indexes>>,
     /// The end of a shard file, or a piece of a blob that is being stored.
@@ -48,7 +50,16 @@ impl<T: Transport> Buffers<T> {
     /// Lets go of every shard being written or read, but not of the memory.
     pub(crate) fn release(&mut self) {
         self.sinks.clear();
-        self.spare.extend(self.places.drain(..).map(|place| place.memory));
+        // The first place comes last, and so gets the same memory again.
+        for place in self.places.drain(..).rev() {
+            self.shards.push(place.memory.shard);
+            self.spare.push(place.memory.early);
+        }
+    }
+
+    /// Memory for a place.
+    pub(crate) fn memory(shards: &mut Vec<Vec<u8>>, spare: &mut Vec<Vec<u8>>) -> Memory {
+        Memory { shard: shards.pop().unwrap_or_default(), early: spare.pop().unwrap_or_default() }
     }
 }
 
