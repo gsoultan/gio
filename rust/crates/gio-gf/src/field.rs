@@ -24,6 +24,7 @@ pub struct Factor {
     pub high: [u8; 16],
     /// The multiplication as a matrix of bits, as `GF2P8AFFINEQB` takes it: the
     /// highest byte holds the row of the product's lowest bit.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code, reason = "only x86-64 has the instruction"))]
     pub matrix: u64,
 }
 

@@ -40,20 +40,27 @@ impl Decoder {
         self.have.clear();
         self.work.clear();
         for index in have {
-            if self.have.len() == width || self.have.contains(&index) {
-                return Err(Mismatch);
-            }
-            self.have.push(index);
-            match index.checked_sub(layout.0) {
-                None => self.work.extend((0..layout.0).map(|column| u8::from(column == index))),
-                Some(n) => self.work.extend_from_slice(coder.row(usize::from(n)).ok_or(Mismatch)?),
-            }
+            self.add(coder, index)?;
         }
         if self.have.len() != width {
             return Err(Mismatch);
         }
         invert(&mut self.work, width, &mut self.rows).ok_or(Mismatch)?;
         self.layout = layout;
+        Ok(())
+    }
+
+    /// Adds the row of a shard to the matrix that will be inverted.
+    fn add(&mut self, coder: &Coder, index: u8) -> Result<(), Mismatch> {
+        let data = coder.data().get();
+        if self.have.len() == usize::from(data) || self.have.contains(&index) {
+            return Err(Mismatch);
+        }
+        self.have.push(index);
+        match index.checked_sub(data) {
+            None => self.work.extend((0..data).map(|column| u8::from(column == index))),
+            Some(n) => self.work.extend_from_slice(coder.row(usize::from(n)).ok_or(Mismatch)?),
+        }
         Ok(())
     }
 

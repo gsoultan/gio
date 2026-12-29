@@ -70,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [decode, text, hash, shard]
+        target: [decode, text, hash, shard, code]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

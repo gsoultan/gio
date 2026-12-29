@@ -16,6 +16,7 @@ libfuzzer-sys = "0.4"
 gio-codec = { path = "../crates/gio-codec" }
 gio-crypto = { path = "../crates/gio-crypto" }
 gio-format = { path = "../crates/gio-format" }
+gio-gf = { path = "../crates/gio-gf" }
 gio-obs = { path = "../crates/gio-obs" }
 gio-types = { path = "../crates/gio-types" }
 
@@ -40,5 +41,11 @@ doc = false
 [[bin]]
 name = "shard"
 path = "fuzz_targets/shard.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "code"
+path = "fuzz_targets/code.rs"
 test = false
 doc = false
