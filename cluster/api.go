@@ -262,6 +262,10 @@ func (n *Node) Handler(kind string, next http.Handler) http.Handler {
 			},
 			Transport:     n.client.Transport,
 			FlushInterval: -1,
+			ModifyResponse: func(res *http.Response) error {
+				metaNames(w.Header(), res.Header)
+				return nil
+			},
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 				n.log.Warn("forwarding to leader", "leader", leader.ID, "err", err)
 				unavailable(w, kind)
@@ -269,6 +273,19 @@ func (n *Node) Handler(kind string, next http.Handler) http.Handler {
 		}
 		p.ServeHTTP(w, r)
 	})
+}
+
+// metaNames moves user metadata from one set of headers to the other, with the
+// lower case names the leader sent. Go makes "X-Amz-Meta-Foo" of every header it
+// receives or copies, and clients take "Foo" for the name.
+func metaNames(to, from http.Header) {
+	const prefix = "X-Amz-Meta-"
+	for k, v := range from {
+		if name, ok := strings.CutPrefix(k, prefix); ok {
+			delete(from, k)
+			to[prefix+strings.ToLower(name)] = v
+		}
+	}
 }
 
 func unavailable(w http.ResponseWriter, kind string) {
