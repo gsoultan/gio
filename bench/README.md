@@ -137,6 +137,35 @@ Throughput in MiB/s. "Engine" is the blob API alone, "server" the S3 API:
   go through one more process. Until the gateway is in Rust too, a single server
   has nothing to gain from it but faster large uploads.
 
+## Healing
+
+Measured on 2027-01-01 on such a machine, three rounds of each. Six nodes with
+`gio-node` and 4+2 shards, all on one disk, hold 3,000 objects of 1 MiB and as
+many of 4 KiB. One node loses all its shards and is healed, while 50 requests
+arrive every second, a quarter of each kind. "Go" is the healer in the Go process
+over the same `gio-node`, before it moved to Rust.
+
+99th percentile of the latency in ms, from when a request was due:
+
+| Request | Go: before | while healing | Rust: before | while healing |
+|---|---:|---:|---:|---:|
+| all | 13.0 | 58.3 | 14.3 | 15.3 |
+| GET 4 KiB | 2.6 | 11.9 | 2.4 | 2.8 |
+| GET 1 MiB | 5.0 | 47.5 | 4.5 | 6.1 |
+| PUT 4 KiB | 10.0 | 99.5 | 11.0 | 11.2 |
+| PUT 1 MiB | 14.9 | 45.8 | 17.3 | 21.3 |
+
+- At its default of 128 MB/s (`--heal-rate`), the Rust healer makes the slowest
+  hundredth of all requests 7% slower; the Go healer, which has no limit, made it
+  4.5 times as slow. Objects of 1 MiB suffer most, by 37% for GET and 23% for PUT,
+  because here the healer reads and writes the disk that all nodes share.
+- The limit has a price: the node was whole after 34 seconds, and after 5 with
+  the Go healer. Without requests there is no limit, and both take 5 seconds.
+- A pass that finds nothing to do takes 9 seconds for 800,000 blobs with three
+  shards each. After a dozen of them the process has 14 MiB of memory, and 13 MiB
+  if there are 20,000 blobs; before the first it had 7 MiB. The Go healer keeps
+  every blob in memory.
+
 ## Shard store in Rust
 
 Measured on 2026-12-28 on such a machine.
