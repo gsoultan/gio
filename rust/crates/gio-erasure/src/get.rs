@@ -13,7 +13,7 @@ use crate::{Cluster, Engine, Layout, Source, Transport};
 
 /// How much of the end of a shard file is read to find out about a blob that is
 /// about to be read. A mirrored blob up to this size is there in one answer.
-const TAIL: u64 = 32 << 10;
+pub(crate) const TAIL: u64 = 32 << 10;
 
 /// Longer blocks than any engine writes. A footer that says so is damaged.
 const MAX_BLOCK: u64 = 64 << 20;
@@ -52,13 +52,20 @@ pub(crate) struct Memory {
     pub(crate) early: Vec<u8>,
 }
 
+/// A shard whose footer was read.
+pub(crate) struct Found {
+    pub(crate) footer: Footer,
+    member: usize,
+    index: u8,
+}
+
 /// A stored blob, found and ready to be read.
 pub struct Blob<T: Transport> {
     engine: Engine<T>,
     cluster: Rc<Cluster<T::Node>>,
-    buffers: Lent<T>,
+    pub(crate) buffers: Lent<T>,
     id: BlobId,
-    footer: Footer,
+    pub(crate) footer: Footer,
     /// Whether the places are where the shards are, not only where they should
     /// be.
     located: bool,
@@ -94,7 +101,7 @@ impl<T: Transport> Engine<T> {
         Ok(self.find(id, FOOTER as u64).await?.info())
     }
 
-    async fn find(&self, id: BlobId, tail: u64) -> Result<Blob<T>, Error> {
+    pub(crate) async fn find(&self, id: BlobId, tail: u64) -> Result<Blob<T>, Error> {
         let cluster = self.cluster();
         let mut buffers = self.0.buffers();
         order(&cluster, id, &mut buffers.order);
@@ -108,31 +115,61 @@ impl<T: Transport> Engine<T> {
             let Some((_, number)) = buffers.order.get(position) else { break };
             let read = self.footer(&cluster, id, *number, index, tail, &mut piece).await;
             if let Ok(footer) = read {
-                found = Some((footer, *number, index));
+                found = Some(Found { footer, member: *number, index });
                 break;
             }
         }
+        buffers.piece = piece;
         let located = found.is_none();
-        if located {
-            self.0.locate(&cluster, id, &mut buffers).await;
-            let mut damaged = false;
-            'search: for (number, indexes) in buffers.found.iter().enumerate() {
-                for index in indexes.iter().flat_map(|indexes| indexes.iter()) {
-                    if let Ok(footer) = self.footer(&cluster, id, number, index, tail, &mut piece).await {
-                        found = Some((footer, number, index));
-                        break 'search;
-                    }
-                    damaged = true;
-                }
+        let found = match found {
+            Some(found) => found,
+            None => {
+                self.0.locate(&cluster, id, &mut buffers).await;
+                self.search(&cluster, id, tail, &mut buffers).await?
             }
-            if found.is_none() {
-                let silent = buffers.found.iter().any(Option::is_none);
-                buffers.piece = piece;
-                return Err(if silent || damaged { Error::NotEnoughShards } else { Error::NotFound });
+        };
+        Ok(self.blob(cluster, buffers, id, found, located))
+    }
+
+    /// Reads the footer of a blob from any of the shards in `buffers.found`.
+    pub(crate) async fn search(
+        &self,
+        cluster: &Cluster<T::Node>,
+        id: BlobId,
+        tail: u64,
+        buffers: &mut Lent<T>,
+    ) -> Result<Found, Error> {
+        let mut piece = std::mem::take(&mut buffers.piece);
+        let mut result = Err(Error::NotFound);
+        'search: for (member, indexes) in buffers.found.iter().enumerate() {
+            let Some(indexes) = indexes else {
+                // It may have the blob.
+                result = Err(Error::NotEnoughShards);
+                continue;
+            };
+            for index in indexes.iter() {
+                if let Ok(footer) = self.footer(cluster, id, member, index, tail, &mut piece).await {
+                    result = Ok(Found { footer, member, index });
+                    break 'search;
+                }
+                result = Err(Error::NotEnoughShards);
             }
         }
         buffers.piece = piece;
-        let (footer, member, index) = found.ok_or(Error::NotFound)?;
+        result
+    }
+
+    /// The blob that was found. Unless `located`, its shards are taken to be
+    /// where they should be.
+    pub(crate) fn blob(
+        &self,
+        cluster: Rc<Cluster<T::Node>>,
+        buffers: Lent<T>,
+        id: BlobId,
+        found: Found,
+        located: bool,
+    ) -> Blob<T> {
+        let Found { footer, member, index } = found;
         let mut blob = Blob {
             engine: self.clone(),
             cluster,
@@ -153,7 +190,7 @@ impl<T: Transport> Engine<T> {
             let first = blob.buffers.places.iter().position(|p| p.index == index && p.member == member);
             blob.preferred = first.unwrap_or(0);
         }
-        Ok(blob)
+        blob
     }
 
     /// Reads the footer of a shard, and what is in front of it up to `tail`
@@ -210,7 +247,7 @@ impl<T: Transport> Blob<T> {
         let full = self.footer.block;
         let block = self.at / full;
         let size = self.footer.shard_len(block);
-        self.load(block, size).await?;
+        self.load(block, size, false).await?;
         // Which shard, and which part of it.
         let within = self.at % full;
         let index = within.checked_div(size).and_then(|n| u8::try_from(n).ok()).ok_or(Error::Corrupt)?;
@@ -228,6 +265,11 @@ impl<T: Transport> Blob<T> {
         };
         cut(shard, 0, start, end);
         Ok(Some(shard))
+    }
+
+    /// Whether all of it has been read already.
+    pub(crate) fn is_read(&self) -> bool {
+        self.whole
     }
 
     fn is_mirrored(&self) -> bool {
@@ -279,8 +321,9 @@ impl<T: Transport> Blob<T> {
     }
 
     /// Reads and checks the shards of a block that are wanted, or computes them
-    /// from others.
-    async fn load(&mut self, block: u64, size: u64) -> Result<(), Error> {
+    /// from others. Those are the ones with bytes of the selected part, or `all`,
+    /// also where the blob has ended and they are nothing but zeros.
+    async fn load(&mut self, block: u64, size: u64, all: bool) -> Result<(), Error> {
         if self.current == Some(block) {
             return Ok(());
         }
@@ -299,10 +342,10 @@ impl<T: Transport> Blob<T> {
         let end = self.end.saturating_sub(1);
         let final_block = end / footer.block;
         let first = holder(self.at);
-        let last = if block == final_block { holder(end) } else { data.saturating_sub(1) };
+        let last = if block == final_block && !all { holder(end) } else { data.saturating_sub(1) };
         // How far a shard is wanted. The last block may not need all of them.
         let until = |index| {
-            if index <= holder(end) { final_block } else { final_block.saturating_sub(1).max(block) }
+            if all || index <= holder(end) { final_block } else { final_block.saturating_sub(1).max(block) }
         };
         loop {
             let places = &mut self.buffers.places;
@@ -405,6 +448,56 @@ impl<T: Transport> Blob<T> {
             let sources = loaded().map(|place| &place.memory.shard[..]);
             decoder.shard(index, sources, out).map_err(|_| Error::Corrupt)?;
         }
+        Ok(())
+    }
+}
+
+/// What a repair needs besides.
+impl<T: Transport> Blob<T> {
+    /// Gets ready the whole of a block, for [`Blob::write_shard`].
+    pub(crate) async fn load_block(&mut self, block: u64) -> Result<(), Error> {
+        if self.whole {
+            return Ok(());
+        }
+        (self.at, self.end) = (block.saturating_mul(self.footer.block.get()), self.footer.size);
+        self.load(block, self.footer.shard_len(block), true).await
+    }
+
+    /// Appends shard `index` of that block to `out`, with its checksum, whether
+    /// the cluster has that shard or not.
+    pub(crate) fn write_shard(&self, block: u64, index: u8, out: &mut Vec<u8>) -> Result<(), Error> {
+        let buffers = &*self.buffers;
+        if self.whole {
+            let end = buffers.piece.len().saturating_sub(FOOTER);
+            out.extend_from_slice(buffers.piece.get(..end).unwrap_or_default());
+            return Ok(());
+        }
+        let any = self.is_mirrored();
+        let shard = |index| {
+            let read = buffers.places.iter().find(|place| place.loaded && (any || place.index == index));
+            match read {
+                Some(place) => Some(&place.memory.shard),
+                None => buffers.shards.get(usize::from(index)),
+            }
+        };
+        let data = self.footer.data;
+        let start = out.len().saturating_add(CRC);
+        out.extend_from_slice(&[0; CRC]);
+        match index.checked_sub(data.get()).filter(|_| !any) {
+            None => out.extend_from_slice(shard(index).ok_or(Error::NotEnoughShards)?),
+            Some(number) => {
+                let layout = Layout { data, parity: self.footer.parity };
+                let coder = self.engine.0.coder(layout)?.ok_or(Error::Corrupt)?;
+                let size = usize::try_from(self.footer.shard_len(block)).map_err(|_| Error::Corrupt)?;
+                out.resize(start.saturating_add(size), 0);
+                let sources = (0..data.get()).map(|index| shard(index).map_or(&[][..], |shard| &shard[..]));
+                let to = out.get_mut(start..).ok_or(Error::Corrupt)?;
+                coder.parity_shard(number, sources, to).map_err(|_| Error::Corrupt)?;
+            }
+        }
+        let crc = crc32c(out.get(start..).unwrap_or_default()).to_be_bytes();
+        let to = out.get_mut(start.saturating_sub(CRC)..start).ok_or(Error::Corrupt)?;
+        to.copy_from_slice(&crc);
         Ok(())
     }
 }

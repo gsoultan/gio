@@ -302,7 +302,7 @@ Every node needs the same root keys and master key. Clients can talk to any node
 - **Metadata** (buckets, versions, uploads, users, configuration) is replicated with Raft. Followers forward S3 and console requests to the leader, which runs the transaction and replicates it. A cluster keeps working while a majority of nodes is up.
 - **Object data** is split into 1 MiB blocks and erasure coded into `data + parity` shards (default 4+2), each with a CRC32C checksum per chunk. Shards are spread over the nodes by rendezvous hashing; with fewer nodes than shards, the layout shrinks so that losing one node never loses data. Objects up to 128 KiB are mirrored to three nodes instead. A read needs any `data` shards and rebuilds the rest on the fly.
 - **Changing the layout.** `gio cluster layout --data N --parity M` changes the shard counts while the cluster runs. New objects use them at once; the leader then rewrites existing objects in the background, copying each blob with the old layout to a new one and switching the object to it in one metadata transaction, so reads keep working throughout. `gio cluster status` shows the layout, its `layoutEpoch` and `relayoutDone`, which catches up with the epoch when every object has the new layout.
-- **Healing.** The leader checks every object's shards every `--heal-interval` and after membership changes. It rebuilds missing or corrupt shards, moves shards to where they belong after nodes are added or removed, and deletes shards nothing references. Each node verifies its own shards' checksums every `--scrub-interval` and sets corrupt ones aside for the healer.
+- **Healing.** The leader checks every object's shards every `--heal-interval` and after membership changes. It rebuilds missing or corrupt shards, moves shards to where they belong after nodes are added or removed, and deletes shards nothing references. If the leader has a `gio-node`, that does the work, and gives way to requests. Each node verifies its own shards' checksums every `--scrub-interval` and sets corrupt ones aside for the healer.
 - Internal traffic between nodes is signed with the cluster secret, and the Raft transport authenticates connections with it. Use TLS (`--tls-cert`) or a private network between nodes, because shard data is sent in the clear otherwise.
 
 ### Nodes on Rust
@@ -320,6 +320,7 @@ The Go process talks to it over the socket, and the other nodes over the network
 - `gio-node` does not speak TLS yet. If a node has neither a `shards` URL nor an `http://` one, the others code their blobs in Go, and say so in the log. Requests are signed, but not encrypted: use a private network.
 - Never run a node without `--shard-store` while `gio-node` uses its directory.
 - `--memory` limits what blobs may take while they are stored and read. `gio-node` also verifies the checksums, and has its own `--scrub-interval`, `--scrub-rate` and `--metrics-addr`.
+- `--heal-rate` limits how many megabytes per second `gio-node` moves to heal blobs or change their layout while there are requests. Without requests it goes as fast as it can.
 
 A single server can use it too: `gio-node --blobs /srv/gio/engine --addr unix:/run/gio/node.sock --secret-file FILE`, and `gio server --data /srv/gio --engine unix:/run/gio/node.sock --engine-secret-file FILE`.
 
@@ -399,11 +400,11 @@ The server you build today is still the Go one. It can [store its objects with t
 | Foundations: hashes, record formats, logs and metrics in Rust, engine tests shared by Go and Rust, the [blob API](docs/blob-api.md), the [Go baseline](bench/README.md) | done |
 | Shard store: `gio-node` keeps a cluster node's shards, in the same files as Go | done |
 | Erasure coding, and the engine behind the blob API: `gio-node` stores and reads the blobs of a cluster or a single server | done |
-| Healing, scrubbing and rebalancing | next |
-| Metadata store and Raft | planned |
-| S3 API and console | to be decided after the metadata store |
+| Healing, scrubbing, rebalancing and changing the layout | done |
+| Metadata store and Raft | next |
+| S3 API and console | planned |
 
-The Go server and the Rust engine talk through the blob API, so each step can replace its Go counterpart without changing the S3 API or the shard format on disk.
+The Go server and the Rust engine talk through the blob API, so each step can replace its Go counterpart without changing the S3 API or the shard format on disk. In the end no Go is left.
 
 ## Testing
 

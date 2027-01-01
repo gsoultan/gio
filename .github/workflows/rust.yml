@@ -62,7 +62,7 @@ jobs:
       - run: rustup toolchain install nightly --profile minimal --component miri,rust-src
       # These talk to the kernel, which Miri does not emulate, and have no unsafe
       # code of their own.
-      - run: cargo +nightly miri test --workspace --exclude gio-store --exclude gio-erasure --exclude gio-node --locked --lib --tests --target ${{ matrix.target }}
+      - run: cargo +nightly miri test --workspace --exclude gio-store --exclude gio-erasure --exclude gio-cluster --exclude gio-node --locked --lib --tests --target ${{ matrix.target }}
         env:
           MIRIFLAGS: -Zmiri-symbolic-alignment-check -Zmiri-strict-provenance -Zmiri-disable-isolation
 

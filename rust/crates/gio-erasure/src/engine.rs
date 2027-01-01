@@ -104,7 +104,7 @@ impl<T: Transport> Engine<T> {
         let (core, cluster) = (&*self.0, self.cluster());
         each(cluster.members.iter(), |member| async move {
             // Whoever looks for shards without a blob removes what is left.
-            let _ = core.transport.delete(&member.node, blob).await;
+            let _ = core.transport.delete(&member.node, blob, None).await;
         })
         .await;
     }

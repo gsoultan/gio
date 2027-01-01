@@ -7,7 +7,7 @@ use std::io::Read;
 use std::rc::Rc;
 
 use gio_erasure::{Cluster, Layout, Member, Sink, Source, Transport};
-use gio_format::{Footer, Indexes};
+use gio_format::{Entry, Footer, Indexes, ShardName};
 use gio_types::{BlobId, Error};
 
 pub const DOWN: Error = Error::Io(std::io::ErrorKind::NotConnected);
@@ -18,6 +18,8 @@ pub struct State {
     pub down: BTreeSet<String>,
     /// Unless zero, reads return pieces of random lengths.
     pub random_reads: u64,
+    /// When the shards of a blob were written, if not in 1970.
+    pub times: BTreeMap<BlobId, u64>,
 }
 
 #[derive(Clone, Default)]
@@ -169,10 +171,31 @@ impl Transport for Memory {
         Ok(found)
     }
 
-    async fn delete(&self, node: &String, blob: BlobId) -> Result<(), Error> {
+    async fn delete(&self, node: &String, blob: BlobId, index: Option<u8>) -> Result<(), Error> {
         self.check(node)?;
-        self.0.borrow_mut().files.retain(|(id, _, holder), _| *id != blob || holder != node);
+        let gone =
+            |id, n, holder: &String| id == blob && holder == node && index.is_none_or(|index| index == n);
+        self.0.borrow_mut().files.retain(|(id, n, holder), _| !gone(*id, *n, holder));
         Ok(())
+    }
+
+    async fn list(&self, node: &String) -> Result<Reading, Error> {
+        self.check(node)?;
+        let state = self.0.borrow();
+        let mut bytes = Vec::new();
+        for ((blob, index, holder), file) in &state.files {
+            if holder == node {
+                let total = Footer::decode(file.last_chunk().unwrap())?.shards();
+                let name = ShardName { blob: *blob, index: *index, total };
+                let entry = Entry {
+                    name,
+                    size: file.len() as u64,
+                    modified: state.times.get(blob).copied().unwrap_or(0),
+                };
+                bytes.extend_from_slice(entry.line().as_bytes());
+            }
+        }
+        Ok(Reading { bytes, at: 0, random: state.random_reads })
     }
 }
 

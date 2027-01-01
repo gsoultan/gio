@@ -18,6 +18,11 @@ pub enum Route {
     Cluster([u8; 32]),
     /// `/_gio/v1/shards`: the listing.
     List,
+    /// `/_gio/v1/heal/<seconds since 1970>`: a pass of the healer, which may
+    /// delete what nothing refers to if it was written before that time.
+    Heal(u64),
+    /// `/_gio/v1/relayout/<blob>`: gives a blob the layout that new ones get.
+    Relayout(BlobId),
     /// A path of a shard or a blob with something that is not a blob id in it.
     BadBlob,
     /// A shard's path with something that is not a shard index in it.
@@ -27,6 +32,9 @@ pub enum Route {
 }
 
 const SHARD: &str = "/_gio/v1/shard/";
+
+/// The path of the listing.
+pub const LIST: &str = "/_gio/v1/shards";
 
 /// The path of shard `index` of `blob`, or of all its shards.
 #[must_use]
@@ -44,7 +52,7 @@ pub fn shard(blob: BlobId, index: Option<u8>) -> Text<51> {
 /// Reads a path, without its query.
 #[must_use]
 pub fn parse(path: &str) -> Route {
-    if path == "/_gio/v1/shards" {
+    if path == LIST {
         return Route::List;
     }
     if let Some(blob) = path.strip_prefix("/_gio/v1/blob/") {
@@ -52,6 +60,12 @@ pub fn parse(path: &str) -> Route {
     }
     if let Some(digits) = path.strip_prefix("/_gio/v1/cluster/") {
         return hex::decode(digits.as_bytes()).map_or(Route::Unknown, Route::Cluster);
+    }
+    if let Some(before) = path.strip_prefix("/_gio/v1/heal/") {
+        return number(before.as_bytes()).map_or(Route::Unknown, Route::Heal);
+    }
+    if let Some(blob) = path.strip_prefix("/_gio/v1/relayout/") {
+        return BlobId::parse(blob.as_bytes()).map_or(Route::BadBlob, Route::Relayout);
     }
     let Some(rest) = path.strip_prefix(SHARD).map(str::as_bytes) else {
         return Route::Unknown;
@@ -86,6 +100,13 @@ mod tests {
             (&format!("/_gio/v1/cluster/{}", "0f".repeat(32)), Route::Cluster([15; 32])),
             (&format!("/_gio/v1/cluster/{}", "0f".repeat(31)), Route::Unknown),
             ("/_gio/v1/cluster/", Route::Unknown),
+            ("/_gio/v1/heal/1800000000", Route::Heal(1_800_000_000)),
+            ("/_gio/v1/heal/", Route::Unknown),
+            ("/_gio/v1/heal/-1", Route::Unknown),
+            ("/_gio/v1/heal/1/", Route::Unknown),
+            (&format!("/_gio/v1/relayout/{BLOB}"), Route::Relayout(blob)),
+            ("/_gio/v1/relayout/", Route::BadBlob),
+            ("/_gio/v1/relayout", Route::Unknown),
             (&format!("/_gio/v1/shard/{BLOB}/0"), Route::Shard(blob, 0)),
             (&format!("/_gio/v1/shard/{BLOB}/255"), Route::Shard(blob, 255)),
             (&format!("/_gio/v1/shard/{BLOB}/256"), Route::BadIndex),

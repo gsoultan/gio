@@ -10,11 +10,21 @@ impl Indexes {
         }
     }
 
+    /// Whether a shard is among them.
+    #[must_use]
+    pub fn contains(self, index: u8) -> bool {
+        self.0.get(usize::from(index / 64)).is_some_and(|word| word >> (index % 64) & 1 == 1)
+    }
+
+    /// Whether there are none.
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+
     /// The indexes, from the lowest.
     pub fn iter(self) -> impl Iterator<Item = u8> {
-        (0..=u8::MAX).filter(move |index| {
-            self.0.get(usize::from(index / 64)).is_some_and(|word| word >> (index % 64) & 1 == 1)
-        })
+        (0..=u8::MAX).filter(move |index| self.contains(*index))
     }
 
     /// Reads the list that a node answers with: `[0,3]`.
@@ -53,5 +63,8 @@ mod tests {
         for bad in ["", "[", "]", "0", "[256]", "[1,]", "[,]", "[-1]", "[a]", "[0001]", "[99999999999]"] {
             assert_eq!(list(bad), None, "{bad}");
         }
+        let some = Indexes::parse(b"[3,64]").unwrap();
+        assert!(some.contains(64) && !some.contains(0) && !some.is_empty());
+        assert!(Indexes::default().is_empty());
     }
 }

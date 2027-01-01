@@ -8,6 +8,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gio_cluster::Pace;
 use gio_crypto::HmacKey;
 use gio_erasure::Hasher;
 use gio_obs::log::Logger;
@@ -19,7 +20,7 @@ use kinetio_http::{Balance, Config, CoreServer, Request, Response, Shutdown, ser
 use crate::members::{Coded, Current};
 use crate::metrics::Metrics;
 use crate::nodes::Nodes;
-use crate::service::{Core, Kept, Node, log_corrupt};
+use crate::service::{Core, Kept, Node, STALLED, log_corrupt};
 
 /// What the node keeps, and in which directory.
 #[derive(Clone, Debug)]
@@ -80,6 +81,9 @@ pub struct Options {
     pub scrub_interval: Duration,
     /// How many bytes per second that may read; zero is without limit.
     pub scrub_rate: u64,
+    /// How many bytes per second repairing blobs may move while there are
+    /// requests; zero is without limit.
+    pub heal_rate: u64,
     /// How the disk is used.
     pub store: gio_store::Options,
     /// Where log lines go.
@@ -120,6 +124,7 @@ pub fn serve(
     let store_metrics = gio_store::Metrics::register(&mut registry);
     let metrics = Arc::new(Metrics::register(&mut registry));
     let registry = Arc::new(registry);
+    let pace = Arc::new(Pace::new(options.heal_rate));
     let named = |dir: &Path, err: io::Error| io::Error::new(err.kind(), format!("{}: {err}", dir.display()));
     let opened = match &options.data {
         Data::Cluster(dir) => {
@@ -152,6 +157,7 @@ pub fn serve(
     let (options, ready, bound, addrs, balance) = (&options, &ready, &bound, &addrs, &balance);
     let cores = kinetio::Builder::new().workers(cores).run(move |core| {
         let (opened, metrics, registry) = (opened.clone(), metrics.clone(), registry.clone());
+        let pace = pace.clone();
         async move {
             let mut listening = Vec::new();
             for bound in bound {
@@ -173,6 +179,7 @@ pub fn serve(
                 kept,
                 key,
                 metrics,
+                pace,
                 log: options.log,
                 hasher: Hasher::default(),
                 buffers: RefCell::default(),
@@ -188,6 +195,9 @@ pub fn serve(
             // Longer than the Go node keeps an idle connection, so that it
             // never sends a shard down one that is being closed.
             config.keep_alive_timeout = Duration::from_secs(150);
+            // The healer may take its time to read a listing, when the other
+            // nodes have many more shards than this one.
+            config.request_timeout = STALLED;
             // The Go node keeps its connections, and those of a few large
             // blobs could all be on one core.
             let server = CoreServer::new(node, config).with_shutdown(shutdown.clone()).balance(balance, core);

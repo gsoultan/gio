@@ -3,6 +3,7 @@ package s3api
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
@@ -14,9 +15,9 @@ import (
 
 // Changing the erasure layout of a live cluster: new blobs take the new
 // data and parity counts at once, and this pass rewrites existing ones.
-// Each blob stored with another layout is copied to a new blob, which
-// gets the current layout, and the version's segment is pointed at the
-// copy in one metadata transaction; then the old blob is freed. Reads
+// The engine copies each blob stored with another layout to a new blob,
+// which gets the current layout, and the version's segment is pointed at
+// the copy in one metadata transaction; then the old blob is freed. Reads
 // never notice: every blob's footer records its own layout, and a version
 // that changes while it is copied is left for the next pass.
 
@@ -25,7 +26,9 @@ const relayoutDoneKey = "relayout.done"
 
 // relayouter is the part of the cluster engine the pass needs.
 type relayouter interface {
-	NeedsRelayout(ctx context.Context, id engine.BlobID) (bool, error)
+	// Relayout stores a blob under a new id if its layout is not the one
+	// that new blobs get, and says whether it was.
+	Relayout(ctx context.Context, id engine.BlobID) (to engine.BlobID, moved bool, err error)
 }
 
 type relayoutState struct {
@@ -208,81 +211,77 @@ var (
 	errRelayoutRace = errors.New("relayout: the version changed while it was rewritten")
 )
 
+// relayoutHold is how long copies may wait for the version to point at them.
+// The healer takes blobs without a reference for garbage after an hour, and a
+// large version has more of them than can be copied in that time.
+const relayoutHold = 5 * time.Minute
+
 // relayoutVersion rewrites the blobs of one version that need it.
-func (s *Server) relayoutVersion(ctx context.Context, rl relayouter, bucket string, o meta.Object) error {
+func (s *Server) relayoutVersion(ctx context.Context, rl relayouter, bucket string, o meta.Object) (err error) {
+	blobs := o.Blobs() // as the version should still have them
 	moved := map[engine.BlobID]engine.BlobID{}
-	var fresh []engine.BlobID
-	undo := func() {
-		for _, id := range fresh {
-			s.Engine.Delete(context.WithoutCancel(ctx), id)
-		}
-	}
-	for _, seg := range o.Segments {
-		if _, done := moved[seg.Blob]; done {
-			continue
-		}
-		need, err := rl.NeedsRelayout(ctx, seg.Blob)
+	var since time.Time
+	defer func() {
 		if err != nil {
-			undo()
+			s.freeBlobs(slices.Collect(maps.Values(moved))...)
+		}
+	}()
+	swap := func() error {
+		err := s.Meta.UpdateObject(bucket, o.Key, o.VersionID, func(cur *meta.Object) error {
+			if cur.Seq != o.Seq || cur.ETag != o.ETag || cur.Tier != nil || !slices.Equal(cur.Blobs(), blobs) {
+				return errRelayoutRace
+			}
+			for i := range cur.Segments {
+				if id, ok := moved[cur.Segments[i].Blob]; ok {
+					cur.Segments[i].Blob = id
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			if !errors.Is(err, errRelayoutRace) && !errors.Is(err, meta.ErrObjectNotFound) && !errors.Is(err, meta.ErrBucketNotFound) {
+				// It may have happened all the same, and then the version
+				// needs the copies. If not, the healer deletes them.
+				clear(moved)
+			}
 			return err
 		}
-		if !need {
-			continue
-		}
-		id := engine.NewBlobID()
-		if err := s.copyBlob(ctx, seg.Blob, id); err != nil {
-			undo()
-			return err
-		}
-		fresh = append(fresh, id)
-		moved[seg.Blob] = id
-	}
-	if len(moved) == 0 {
-		return errRelayoutNone
-	}
-	old := o.Blobs()
-	err := s.Meta.UpdateObject(bucket, o.Key, o.VersionID, func(cur *meta.Object) error {
-		if cur.Seq != o.Seq || cur.ETag != o.ETag || cur.Tier != nil || !slices.Equal(cur.Blobs(), old) {
-			return errRelayoutRace
-		}
-		for i := range cur.Segments {
-			if id, ok := moved[cur.Segments[i].Blob]; ok {
-				cur.Segments[i].Blob = id
+		for i, id := range blobs {
+			if to, ok := moved[id]; ok {
+				blobs[i] = to
 			}
 		}
+		s.freeBlobs(slices.Collect(maps.Keys(moved))...)
+		clear(moved)
 		return nil
-	})
-	if err != nil {
-		undo()
-		return err
 	}
-	freed := make([]engine.BlobID, 0, len(moved))
-	for id := range moved {
-		freed = append(freed, id)
+	result := errRelayoutNone
+	seen := map[engine.BlobID]bool{}
+	for _, seg := range o.Segments {
+		if seen[seg.Blob] {
+			continue
+		}
+		seen[seg.Blob] = true
+		to, ok, err := rl.Relayout(ctx, seg.Blob)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		if len(moved) == 0 {
+			since = time.Now()
+		}
+		moved[seg.Blob] = to
+		result = nil
+		if time.Since(since) > relayoutHold {
+			if err := swap(); err != nil {
+				return err
+			}
+		}
 	}
-	s.freeBlobs(freed...)
-	return nil
-}
-
-// copyBlob stores the bytes of blob from under a new id, checking that
-// the copy has the same size and checksum.
-func (s *Server) copyBlob(ctx context.Context, from, to engine.BlobID) error {
-	src, err := s.Engine.Stat(ctx, from)
-	if err != nil {
-		return err
+	if len(moved) > 0 {
+		return swap()
 	}
-	rc, err := s.Engine.Get(ctx, from, 0, -1)
-	if err != nil {
-		return err
-	}
-	defer rc.Close()
-	info, err := s.Engine.Put(ctx, to, rc)
-	if err != nil {
-		return err
-	}
-	if info.Size != src.Size || info.MD5 != src.MD5 {
-		s.Engine.Delete(context.WithoutCancel(ctx), to)
-		return errors.New("relayout: the copy does not match the original")
-	}
-	return nil
+	return result
 }

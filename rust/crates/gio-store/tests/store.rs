@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use gio_crypto::crc32c;
-use gio_format::Footer;
+use gio_format::{Footer, ShardName};
 use gio_store::{Metrics, Options, Pass, Shared, Store};
 use gio_test::data::bytes;
 use gio_types::{BlobId, Error};
@@ -93,9 +93,49 @@ async fn listing(store: &Store) -> Vec<String> {
     let mut out = Vec::new();
     let mut listing = store.listing();
     while listing.next(&mut out).await.unwrap() {}
-    let mut lines: Vec<_> = String::from_utf8(out).unwrap().lines().map(str::to_owned).collect();
-    lines.sort();
+    let lines: Vec<_> = String::from_utf8(out).unwrap().lines().map(str::to_owned).collect();
+    assert!(lines.is_sorted(), "{lines:?}");
     lines
+}
+
+#[test]
+fn listings_are_in_order_and_complete() {
+    let dir = Dir::new();
+    kinetio::block_on(async {
+        let store = Store::new(dir.open());
+        // More than fit in one turn on the blocking pool.
+        let files = [(0, 1), (9, 3), (0xfe, 700), (0xff, 512)];
+        for (first, count) in files {
+            for n in 0..count {
+                let id =
+                    BlobId(std::array::from_fn(|at| if at == 0 { first } else { ((n * 7) >> at) as u8 }));
+                let name = ShardName { blob: id, index: 2, total: 3 };
+                fs::write(dir.0.join("shards").join(name.path()), b"some").unwrap();
+            }
+        }
+        assert_eq!(listing(&store).await.len(), 1216);
+    });
+}
+
+#[test]
+fn scratch_space_comes_and_goes() {
+    let dir = Dir::new();
+    kinetio::block_on(async {
+        let store = Store::new(dir.open());
+        let mut scratch = store.scratch();
+        let mut out = b"x".to_vec();
+        assert_eq!(scratch.read(0, 1, &mut out).await, Err(Error::Corrupt));
+        assert_eq!(dir.files("tmp").len(), 0);
+        assert_eq!(scratch.append(&mut b"abc".to_vec()).await, Ok(0));
+        assert_eq!(scratch.append(&mut b"defg".to_vec()).await, Ok(3));
+        scratch.read(2, 3, &mut out).await.unwrap();
+        scratch.read(0, 1, &mut out).await.unwrap();
+        assert_eq!(out, b"xcdea");
+        assert_eq!(scratch.read(6, 2, &mut out).await, Err(Error::Corrupt));
+        assert_eq!(dir.files("tmp").len(), 1);
+        drop(scratch);
+        assert_eq!(dir.files("tmp").len(), 0);
+    });
 }
 
 /// Everything, before the names on the disk are known and after.

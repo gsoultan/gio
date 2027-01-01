@@ -89,10 +89,6 @@ fn holder(engine: &Engine<Memory>, id: BlobId, index: usize) -> String {
 fn meets_the_erasure_contract() {
     let mut run = 0;
     for case in contract::parse(&text("erasure.contract")) {
-        // Healing is still up to the Go node.
-        if case.steps.iter().any(|step| step.op == "heal") {
-            continue;
-        }
         run += 1;
         let mut engine = Blocking::new(1, Layout::SINGLE, Options::default());
         let mut blobs = HashMap::new();
@@ -125,6 +121,33 @@ fn meets_the_erasure_contract() {
                 ("down", Some((id, _))) => {
                     let node = holder(&engine.engine, *id, number("rank").unwrap() as usize);
                     memory.0.borrow_mut().down.insert(node);
+                    Ok(())
+                }
+                ("wipe", Some((id, _))) => {
+                    let node = holder(&engine.engine, *id, number("rank").unwrap() as usize);
+                    memory.0.borrow_mut().files.retain(|(_, _, holder), _| *holder != node);
+                    Ok(())
+                }
+                ("add-nodes", _) => {
+                    let before = engine.engine.cluster();
+                    let count = before.members.len() + number("count").unwrap() as usize;
+                    engine.engine.set_cluster(cluster(count, before.layout));
+                    Ok(())
+                }
+                ("heal", Some((id, _))) => {
+                    let (done, result) = engine.runtime.block_on(engine.engine.repair(*id, &async |_| {}));
+                    if let Some(rebuilt) = number("rebuilt") {
+                        assert_eq!(done.rebuilt, rebuilt, "{at}");
+                    }
+                    result
+                }
+                ("placed", Some((id, _))) => {
+                    let count = number("count").unwrap() as usize;
+                    assert_eq!(memory.count(*id), count, "{at}");
+                    for index in 0..count {
+                        let node = holder(&engine.engine, *id, index);
+                        assert!(memory.0.borrow().files.contains_key(&(*id, index as u8, node)), "{at}");
+                    }
                     Ok(())
                 }
                 ("shards", Some((id, _))) => {

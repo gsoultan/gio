@@ -113,6 +113,52 @@ Until it has a list, the server answers requests for blobs with 503 and
 `X-Gio-Error: members-unknown`, and the gateway sends the list again. A server
 for a single node does not have this path and answers 404.
 
+### Healing
+
+The gateway knows which blobs are in use, and the engine has the shards, so a pass
+of the healer takes both. One node does it for the cluster:
+
+    POST /_gio/v1/heal/{time}
+
+- `time` is the Unix time in seconds. Blobs that are not in use and were written
+  before it are deleted. It has to be earlier than any upload that is still
+  running, because nothing refers to a blob until it is complete.
+- The body has the id of every blob in use, 16 bytes each, in any order and more
+  than once if that is easier. Behind them are 32 bytes: the HMAC-SHA256, with the
+  shared secret, of the path, `"\n"` and the ids. The server MUST answer 403 and do
+  nothing if it is wrong, because with half a list the other half would be lost.
+- The gateway MUST read the ids after it has chosen `time`, and all from one state
+  of its metadata.
+
+The answer is 200 at once, and then a line of JSON for each thing there is to say:
+
+    {"blob": "0f…", "lost": true}
+    {"blob": "1e…", "error": "not enough shards available"}
+    {"blobs": 1000, "waiting": 7, "copied": 2, "rebuilt": 30, "removed": 2,
+     "failed": 1, "missing": 1, "collected": 0, "nodes": [
+       {"id": "n1", "down": false, "blobs": 970}, …], "done": false}
+
+- `lost` means that no node has anything of a blob that should be there, and
+  `error` that it could not be repaired now. Blobs that were deleted since the
+  gateway read its metadata are among them too, so it has to look again.
+- The report, here on several lines, comes about every second, and the last has
+  `"done": true`. Without that one, or with `{"error": …}`, the pass was not
+  completed.
+- `copied`, `rebuilt` and `removed` count shards; the others count blobs. The
+  `blobs` of a node are those in use of which it had a shard when the pass began. A
+  node that is leaving can go once that is zero.
+- Closing the connection ends the pass. So does a new list of nodes: the gateway
+  closes the connection then and starts another.
+
+### Another layout
+
+    POST /_gio/v1/relayout/{id}
+
+Stores a blob once more if new blobs of its size get other numbers of data and
+parity shards by now. The answer is 200 at once, and then a line: `{"blob": "…"}`
+with the new id, `{}` if the blob is fine as it is, or `{"error": "…"}`. The old
+blob stays until the gateway deletes it.
+
 ## Checking a server
 
 The contract in [`testdata/engine`](../testdata/engine/README.md) runs against

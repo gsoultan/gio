@@ -3,6 +3,8 @@ package remote_test
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"net"
@@ -277,5 +279,67 @@ func TestNew(t *testing.T) {
 	}
 	if _, err := remote.New("http://host:1", "short"); err == nil {
 		t.Error("a short secret was accepted")
+	}
+}
+
+func TestHeal(t *testing.T) {
+	ids := []engine.BlobID{{1}, {2}, {3}}
+	used := func(fn func(engine.BlobID) error) error {
+		for _, id := range ids {
+			if err := fn(id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	before := time.Unix(1_800_000_000, 0)
+	answer := `{"blob":"` + ids[1].String() + `","lost":true}
+{"blob":"` + ids[2].String() + `","error":"why"}
+{"blobs":3,"copied":1,"nodes":[{"id":"n1","down":false,"blobs":2},{"id":"n2","down":true,"blobs":0}],"done":false}
+`
+	got := make(chan []byte, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil || !nodeauth.Verify(secret, r) || r.URL.Path != "/_gio/v1/heal/1800000000" {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		got <- body
+		io.WriteString(w, answer)
+	}))
+	t.Cleanup(srv.Close)
+	c := client(t, srv.URL)
+	failed := map[engine.BlobID]error{}
+	var last remote.HealReport
+	heal := func(used func(func(engine.BlobID) error) error) error {
+		return c.Heal(context.Background(), before, used, func(r remote.HealReport) { last = r },
+			func(id engine.BlobID, err error) { failed[id] = err })
+	}
+	if err := heal(used); err == nil {
+		t.Fatal("a pass that broke off passed for done")
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write(append([]byte("/_gio/v1/heal/1800000000\n"), bytes.Join([][]byte{ids[0][:], ids[1][:], ids[2][:]}, nil)...))
+	if body := <-got; len(body) != 80 || !bytes.Equal(body[48:], mac.Sum(nil)) {
+		t.Fatalf("sent %x", body)
+	}
+	if len(failed) != 2 || !errors.Is(failed[ids[1]], engine.ErrNotFound) || failed[ids[2]].Error() != "why" {
+		t.Fatalf("failed: %v", failed)
+	}
+	if last.Blobs != 3 || last.Copied != 1 || len(last.Nodes) != 2 || !last.Nodes[1].Down || last.Nodes[0].Blobs != 2 {
+		t.Fatalf("got %+v", last)
+	}
+	answer += `{"blobs":3,"done":true}`
+	if err := heal(used); err != nil || !last.Done {
+		t.Fatal(err, last)
+	}
+	// With half a list, the blobs of the other half would be deleted.
+	broken := errors.New("broken")
+	<-got
+	if err := heal(func(fn func(engine.BlobID) error) error { return errors.Join(fn(ids[0]), broken) }); !errors.Is(err, broken) {
+		t.Fatalf("got %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatal("half a list passed for all")
 	}
 }

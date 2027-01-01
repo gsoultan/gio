@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gio_crypto::HmacKey;
 use gio_erasure::{Sink, Source, Transport};
 use gio_format::{Indexes, auth, route};
-use gio_store::{Shard, Store, Upload};
+use gio_store::{Listing, Shard, Store, Upload};
 use gio_types::{BlobId, Error};
 use kinetio::time::timeout;
 use kinetio_http::client::{ClientConn, ClientError};
@@ -121,10 +121,9 @@ enum Bytes {
 
 impl Conn {
     /// Writes the start of a request's head.
-    fn head(&mut self, key: &HmacKey, peer: &Peer, method: &str, blob: BlobId, index: Option<u8>) {
-        let path = route::shard(blob, index);
+    fn head(&mut self, key: &HmacKey, peer: &Peer, method: &str, path: &str) {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_secs();
-        let signed = auth::sign(key, method, path.as_str(), now);
+        let signed = auth::sign(key, method, path, now);
         self.head.clear();
         // Writing to a Vec cannot fail.
         let _ = write!(self.head, "{method} {path} HTTP/1.1\r\nhost: ");
@@ -170,14 +169,13 @@ impl Nodes {
         &self,
         peer: &Peer,
         method: &str,
-        blob: BlobId,
-        index: Option<u8>,
+        path: &str,
         bytes: Bytes,
         mut on_header: impl FnMut(&str, &str),
     ) -> Result<Conn, Error> {
         loop {
             let mut conn = peer.connect().await?;
-            conn.head(&self.key, peer, method, blob, index);
+            conn.head(&self.key, peer, method, path);
             let _ = match bytes {
                 Bytes::All => Ok(()),
                 Bytes::From(start, end) => {
@@ -249,9 +247,10 @@ fn closed(peer: &Peer, stale: bool, err: &ClientError) -> Error {
     failed(err)
 }
 
-/// A shard that is read from a node.
+/// A shard, or a listing of them, that is read from a node.
 pub(crate) enum Incoming {
     Here { shard: Shard, at: u64, end: u64 },
+    Listing(Box<Listing>),
     There { peer: Rc<Peer>, conn: Option<Conn> },
 }
 
@@ -272,6 +271,12 @@ impl Source for Incoming {
                 out.truncate(before.saturating_add(read));
                 *at = at.saturating_add(read as u64);
                 Ok(read)
+            }
+            Self::Listing(listing) => {
+                let before = out.len();
+                // There may be nothing to add and more to come.
+                while listing.next(out).await? && out.len() == before {}
+                Ok(out.len().saturating_sub(before))
             }
             Self::There { conn, .. } => {
                 let Some(conn) = conn else { return Ok(0) };
@@ -310,7 +315,7 @@ impl Transport for Nodes {
             Place::There(peer) => peer.clone(),
         };
         let mut conn = peer.connect().await?;
-        conn.head(&self.key, &peer, "PUT", blob, Some(index));
+        conn.head(&self.key, &peer, "PUT", route::shard(blob, Some(index)).as_str());
         let _ = match length {
             Some(length) => write!(conn.head, "content-length: {length}\r\n\r\n"),
             None => write!(conn.head, "transfer-encoding: chunked\r\n\r\n"),
@@ -335,8 +340,8 @@ impl Transport for Nodes {
                 if shard.size() < end { Err(Error::Corrupt) } else { Ok(Incoming::Here { shard, at, end }) }
             }
             Place::There(peer) => {
-                let bytes = Bytes::From(at, end);
-                let conn = self.ask(peer, "GET", blob, Some(index), bytes, |_, _| {}).await?;
+                let path = route::shard(blob, Some(index));
+                let conn = self.ask(peer, "GET", path.as_str(), Bytes::From(at, end), |_, _| {}).await?;
                 Ok(Incoming::There { peer: peer.clone(), conn: Some(conn) })
             }
         }
@@ -360,8 +365,8 @@ impl Transport for Nodes {
                 (Incoming::Here { shard, at: end.saturating_sub(length), end }, Some(end))
             }
             Place::There(peer) => {
-                let mut size = None;
-                let conn = self.ask(peer, "GET", blob, Some(index), Bytes::Last(length), |name, value| {
+                let (mut size, path) = (None, route::shard(blob, Some(index)));
+                let conn = self.ask(peer, "GET", path.as_str(), Bytes::Last(length), |name, value| {
                     // `bytes 5-9/10`
                     if name.eq_ignore_ascii_case("content-range") {
                         size = value.rsplit_once('/').and_then(|(_, size)| size.parse().ok());
@@ -383,7 +388,8 @@ impl Transport for Nodes {
         match node {
             Place::Here => self.store.indexes(blob).await,
             Place::There(peer) => {
-                let mut conn = self.ask(peer, "GET", blob, None, Bytes::All, |_, _| {}).await?;
+                let path = route::shard(blob, None);
+                let mut conn = self.ask(peer, "GET", path.as_str(), Bytes::All, |_, _| {}).await?;
                 let found = Indexes::parse(conn.rest().await?).ok_or(Error::Io(ErrorKind::InvalidData));
                 peer.keep(conn);
                 found
@@ -391,15 +397,26 @@ impl Transport for Nodes {
         }
     }
 
-    async fn delete(&self, node: &Place, blob: BlobId) -> Result<(), Error> {
+    async fn delete(&self, node: &Place, blob: BlobId, index: Option<u8>) -> Result<(), Error> {
         match node {
-            Place::Here => self.store.delete(blob, None).await,
+            Place::Here => self.store.delete(blob, index).await,
             Place::There(peer) => {
-                let mut conn = self.ask(peer, "DELETE", blob, None, Bytes::All, |_, _| {}).await?;
+                let path = route::shard(blob, index);
+                let mut conn = self.ask(peer, "DELETE", path.as_str(), Bytes::All, |_, _| {}).await?;
                 conn.rest().await?;
                 peer.keep(conn);
                 Ok(())
             }
         }
+    }
+
+    async fn list(&self, node: &Place) -> Result<Incoming, Error> {
+        Ok(match node {
+            Place::Here => Incoming::Listing(Box::new(self.store.listing())),
+            Place::There(peer) => {
+                let conn = self.ask(peer, "GET", route::LIST, Bytes::All, |_, _| {}).await?;
+                Incoming::There { peer: peer.clone(), conn: Some(conn) }
+            }
+        })
     }
 }

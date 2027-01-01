@@ -121,3 +121,19 @@ pub fn code(coder: &Coder, decoder: &mut Decoder, shards: &mut [Vec<u8>], out: &
 pub fn authenticate(key: &HmacKey, path: &str, value: &str, now: u64) -> bool {
     auth::verify(key, "GET", path, value, now) && auth::sign(key, "PUT", path, now).as_str() != value
 }
+
+/// Reads a listing and computes what is missing from it, as the healer does.
+pub fn heal(path: &str, line: &[u8], coder: &Coder, data: &[Vec<u8>], out: &mut [u8]) -> Option<u64> {
+    let entry = Entry::parse(line)?;
+    let before = match route::parse(path) {
+        Route::Heal(before) => before,
+        Route::Relayout(blob) if blob == entry.name.blob => 0,
+        _ => return None,
+    };
+    let mut has = Indexes::default();
+    has.insert(entry.name.index);
+    if !has.is_empty() && !has.contains(0) {
+        coder.parity_shard(0, data.iter().map(|shard| &shard[..]), out).ok()?;
+    }
+    Some(before)
+}

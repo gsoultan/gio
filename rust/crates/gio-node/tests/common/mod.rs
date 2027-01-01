@@ -42,6 +42,7 @@ impl Node {
             memory: 100_000_000,
             scrub_interval: Duration::ZERO,
             scrub_rate: 0,
+            heal_rate: 0,
             store: gio_store::Options::default(),
             log: Logger::stderr(Level::Error),
         };

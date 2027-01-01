@@ -14,6 +14,7 @@ publish = false
 # and bytehunt. ci/check-deps.sh fails on anything else, for tests too.
 [workspace.dependencies]
 bytesum = "0.1.0"
+gio-cluster = { path = "crates/gio-cluster" }
 gio-codec = { path = "crates/gio-codec" }
 gio-crypto = { path = "crates/gio-crypto" }
 gio-erasure = { path = "crates/gio-erasure" }

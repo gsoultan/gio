@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use gio_cluster::Pace;
 use gio_crypto::HmacKey;
 use gio_erasure::Hasher;
 use gio_format::route::{self, Route};
@@ -26,7 +27,7 @@ pub(crate) const PIECE: usize = 64 << 10;
 /// Buffers a core keeps.
 const KEEP: usize = 64;
 
-/// How long a sender may leave an upload hanging.
+/// How long the other side may leave an upload or an answer hanging.
 pub(crate) const STALLED: Duration = Duration::from_secs(300);
 
 /// What a node stores, as one core sees it.
@@ -45,6 +46,7 @@ pub(crate) struct Core {
     pub(crate) kept: Kept,
     pub(crate) key: Rc<HmacKey>,
     pub(crate) metrics: Arc<Metrics>,
+    pub(crate) pace: Arc<Pace>,
     pub(crate) log: Logger,
     /// Used for blobs that are kept as files.
     pub(crate) hasher: Hasher,
@@ -87,6 +89,11 @@ impl Core {
         }
         let reads = matches!(method, Method::Get | Method::Head);
         let route = route::parse(path);
+        // Everything but work in the background, which has to give way.
+        let _running = match route {
+            Route::Heal(_) | Route::Relayout(_) => None,
+            _ => Some(self.pace.request()),
+        };
         match (&self.kept, route) {
             (_, Route::BadBlob) => {
                 return (Op::Other, self.refuse(out, StatusCode::BAD_REQUEST, "bad blob id").await);
@@ -144,7 +151,20 @@ impl Core {
             (Kept::Shards(store, _), Route::List) if reads => {
                 return (Op::List, self.list(store, out).await);
             }
-            (Kept::Shards(..), Route::List | Route::Cluster(_)) => {}
+            // These two are in boxes, so that they do not make every request larger.
+            (Kept::Shards(store, coded), Route::Heal(cutoff)) if method == Method::Post => {
+                let Some(engine) = coded.engine() else {
+                    return (Op::Other, self.unknown_members(out).await);
+                };
+                return (Op::Heal, Box::pin(self.heal(engine, store, path, cutoff, body, out)).await);
+            }
+            (Kept::Shards(_, coded), Route::Relayout(blob)) if method == Method::Post => {
+                let Some(engine) = coded.engine() else {
+                    return (Op::Other, self.unknown_members(out).await);
+                };
+                return (Op::Relayout, Box::pin(self.relayout(engine, blob, out)).await);
+            }
+            (Kept::Shards(..), Route::List | Route::Cluster(_) | Route::Heal(_) | Route::Relayout(_)) => {}
             (_, _) => return (Op::Other, self.refuse(out, StatusCode::NOT_FOUND, "not found").await),
         }
         (Op::Other, self.refuse(out, StatusCode::METHOD_NOT_ALLOWED, "method not allowed").await)
