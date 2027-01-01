@@ -100,6 +100,13 @@ fn any_layout_survives_any_loss() {
         let sources = have.iter().map(|from| &shards[usize::from(*from)][start..]);
         decoder.shard(index as u8, sources, &mut out).unwrap();
         assert_eq!(out, shards[index][start..]);
+        // And any parity shard from those with the data.
+        if parity > 0 {
+            let n = g.below(parity);
+            let sources = shards[..data].iter().map(|shard| &shard[start..]);
+            coder.parity_shard(n as u8, sources, &mut out).unwrap();
+            assert_eq!(out, shards[data + n][start..]);
+        }
     });
 }
 
@@ -123,6 +130,10 @@ fn what_does_not_fit_is_refused() {
     let mut decoder = Decoder::new();
     let source = [0; 4];
     let sources = || [&source[..]; 2].into_iter();
+    assert_eq!(coder.parity_shard(0, sources(), &mut [0; 4]), Ok(()));
+    assert_eq!(coder.parity_shard(1, sources(), &mut [0; 4]), Err(Mismatch));
+    assert_eq!(coder.parity_shard(0, sources(), &mut [0; 5]), Err(Mismatch));
+    assert_eq!(coder.parity_shard(0, sources().take(1), &mut [0; 4]), Err(Mismatch));
     assert_eq!(decoder.shard(0, sources(), &mut [0; 4]), Err(Mismatch));
     for bad in [&[0][..], &[0, 0], &[0, 1, 2], &[0, 3], &[]] {
         assert_eq!(decoder.prepare(&coder, bad.iter().copied()), Err(Mismatch), "{bad:?}");

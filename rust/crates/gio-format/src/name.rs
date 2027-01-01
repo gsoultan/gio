@@ -106,6 +106,17 @@ impl Entry {
         out.push(b"\n");
         out
     }
+
+    /// Reads such a line, without its end.
+    #[must_use]
+    pub fn parse(line: &[u8]) -> Option<Self> {
+        let mut fields = line.split(|c| *c == b' ');
+        let blob = BlobId::parse(fields.next()?)?;
+        let index = u8::try_from(number(fields.next()?)?).ok()?;
+        let total = u16::try_from(number(fields.next()?)?).ok().filter(|total| *total <= MAX_TOTAL)?;
+        let (size, modified) = (number(fields.next()?)?, number(fields.next()?)?);
+        fields.next().is_none().then_some(Self { name: ShardName { blob, index, total }, size, modified })
+    }
 }
 
 #[cfg(test)]
@@ -166,5 +177,27 @@ mod tests {
         assert_eq!(entry.line().as_str(), format!("{BLOB} 255 510 {0} {0}\n", u64::MAX));
         let entry = Entry { name, size: 64, modified: 0 };
         assert_eq!(entry.line().as_str(), format!("{BLOB} 255 510 64 0\n"));
+    }
+
+    #[test]
+    fn lines_are_read_back() {
+        let name = ShardName { blob: BLOB.parse().unwrap(), index: 2, total: 3 };
+        let entry = Entry { name, size: 1 << 40, modified: 1_800_000_000 };
+        let line = entry.line();
+        assert_eq!(Entry::parse(line.as_str().trim_end().as_bytes()), Some(entry));
+        for bad in [
+            "",
+            BLOB,
+            &format!("{BLOB} 2 3 4"),
+            &format!("{BLOB} 2 3 4 5 6"),
+            &format!("{BLOB} 2 3 4 5\n"),
+            &format!("{BLOB} 2  3 4 5"),
+            &format!("{BLOB} 256 300 4 5"),
+            &format!("{BLOB} 2 511 4 5"),
+            &format!("{BLOB} 2 3 4 -5"),
+            &format!("{BLOB}0 2 3 4 5"),
+        ] {
+            assert_eq!(Entry::parse(bad.as_bytes()), None, "{bad:?}");
+        }
     }
 }

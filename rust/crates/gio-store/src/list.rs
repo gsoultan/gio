@@ -26,16 +26,27 @@ impl Walk {
 
     pub(crate) async fn next(&mut self) -> io::Result<Option<ShardName>> {
         loop {
-            let Some((first, dir)) = &mut self.dir else {
-                let Ok(first) = u8::try_from(self.next) else { return Ok(None) };
-                self.next = self.next.saturating_add(1);
-                self.dir = Some((first, fs::read_dir(self.store.0.dir(first)).await?));
-                continue;
-            };
-            let Some(entry) = dir.next_entry().await? else {
-                self.dir = None;
-                continue;
-            };
+            if let Some(name) = self.next_here().await? {
+                return Ok(Some(name));
+            }
+            if !self.enter().await? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// Goes to the next directory. Returns false after the last.
+    async fn enter(&mut self) -> io::Result<bool> {
+        let Ok(first) = u8::try_from(self.next) else { return Ok(false) };
+        self.next = self.next.saturating_add(1);
+        self.dir = Some((first, fs::read_dir(self.store.0.dir(first)).await?));
+        Ok(true)
+    }
+
+    /// The next file of the directory it is in.
+    async fn next_here(&mut self) -> io::Result<Option<ShardName>> {
+        let Some((first, dir)) = &mut self.dir else { return Ok(None) };
+        while let Some(entry) = dir.next_entry().await? {
             // A shard in the wrong directory is one that no request finds.
             let name = ShardName::parse(entry.file_name().as_encoded_bytes());
             if let Some(name) = name.filter(|name| name.blob.0.first() == Some(first)) {
@@ -43,21 +54,25 @@ impl Walk {
                 return Ok(Some(name));
             }
         }
+        self.dir = None;
+        Ok(None)
     }
 }
 
 /// The listing of every shard on this node, one line each: see
-/// [`Entry::line`]. The healer reads one from every node.
+/// [`Entry::line`]. They are in the order of their names, so that the healer can
+/// go through those of all nodes side by side, without having to keep any.
 pub struct Listing {
     walk: Walk,
     /// Away while the blocking pool has it.
     batch: Option<Batch>,
-    ended: bool,
 }
 
 struct Batch {
     shared: Arc<Shared>,
+    /// What is in one directory, and how many of those were listed.
     names: Vec<ShardName>,
+    done: usize,
     path: PathBuf,
 }
 
@@ -70,24 +85,26 @@ impl Listing {
     /// then, and must not pass for it: the healer takes a shard that is not
     /// listed for lost.
     pub async fn next(&mut self, out: &mut Vec<u8>) -> Result<bool, Error> {
-        if self.ended {
-            return Ok(false);
-        }
         let mut batch = self.batch.take().ok_or(Error::Io(ErrorKind::Other))?;
-        batch.names.clear();
-        while batch.names.len() < BATCH {
-            match self.walk.next().await? {
-                Some(name) => batch.names.push(name),
-                None => {
-                    self.ended = true;
-                    break;
-                }
+        let mut sorted = true;
+        while batch.done >= batch.names.len() {
+            (batch.done, sorted) = (0, false);
+            batch.names.clear();
+            if !self.walk.enter().await? {
+                self.batch = Some(batch);
+                return Ok(false);
+            }
+            while let Some(name) = self.walk.next_here().await? {
+                batch.names.push(name);
             }
         }
         // The times and lengths come from the files' inodes, which may have to
         // be read from the disk one by one.
         let mut lines = std::mem::take(out);
         (batch, *out) = kinetio::spawn_blocking(move || {
+            if !sorted {
+                batch.names.sort_unstable();
+            }
             batch.stat(&mut lines);
             (batch, lines)
         })
@@ -99,7 +116,9 @@ impl Listing {
 
 impl Batch {
     fn stat(&mut self, out: &mut Vec<u8>) {
-        for name in &self.names {
+        let from = self.done.min(self.names.len());
+        self.done = from.saturating_add(BATCH);
+        for name in self.names.iter().skip(from).take(BATCH) {
             self.shared.locate(name, &mut self.path);
             let meta = match std::fs::metadata(&self.path) {
                 Ok(meta) => meta,
@@ -123,8 +142,8 @@ impl Store {
     #[must_use]
     pub fn listing(&self) -> Listing {
         let shared = self.0.shared.clone();
-        let batch = Batch { shared, names: Vec::with_capacity(BATCH), path: PathBuf::with_capacity(256) };
-        Listing { walk: Walk::new(self.clone()), batch: Some(batch), ended: false }
+        let batch = Batch { shared, names: Vec::new(), done: 0, path: PathBuf::with_capacity(256) };
+        Listing { walk: Walk::new(self.clone()), batch: Some(batch) }
     }
 
     /// Looks at the name of every shard once, after which requests find their

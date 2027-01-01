@@ -171,22 +171,28 @@ fn copy_first(shards: &mut [Vec<u8>], data: usize) {
 
 /// Writes a piece of a shard to its node, which `start` starts to store it on if
 /// there is no `sink` yet. After the last piece there is none any more.
-async fn send<S: Sink>(
+pub(crate) async fn send<S: Sink>(
     sink: &mut Option<S>,
     start: impl AsyncFn() -> Result<S, Error>,
     piece: &mut Vec<u8>,
     last: bool,
 ) -> Result<(), Error> {
-    let mut open = match sink.take() {
-        Some(open) => open,
-        None => start().await?,
-    };
-    open.write(piece).await?;
-    if last {
-        return open.commit().await;
+    let mut again = sink.is_none();
+    loop {
+        let sent = async {
+            let mut open = match sink.take() {
+                Some(open) => open,
+                None => start().await?,
+            };
+            open.write(piece).await?;
+            if last { open.commit().await.map(|()| None) } else { Ok(Some(open)) }
+        };
+        match sent.await {
+            // All of the shard so far is still here.
+            Err(Error::Io(ErrorKind::ConnectionAborted)) if again => again = false,
+            result => return result.map(|open| *sink = open),
+        }
     }
-    *sink = Some(open);
-    Ok(())
 }
 
 impl<T: Transport> Engine<T> {
@@ -294,15 +300,9 @@ impl<T: Transport> Engine<T> {
                     Slot::Open(sink) => Some(sink),
                     Slot::Stored | Slot::Failed => return,
                 };
-                let again = sink.is_none();
                 let Some(target) = target else { return };
                 let start = || core.transport.put(&target.node, blob, index, length);
-                let mut sent = send(&mut sink, start, shard, last).await;
-                if again && sent == Err(Error::Io(ErrorKind::ConnectionAborted)) {
-                    sink = None;
-                    sent = send(&mut sink, start, shard, last).await;
-                }
-                if sent.is_ok() {
+                if send(&mut sink, start, shard, last).await.is_ok() {
                     *slot = sink.map_or(Slot::Stored, Slot::Open);
                 }
             })

@@ -13,8 +13,10 @@
 //! | `GET /_gio/v1/shards` | every shard, one line each |
 //! | `PUT /_gio/v1/cluster/<SHA-256>` | takes the list of the cluster's nodes |
 //! | `PUT`, `GET`, `HEAD`, `DELETE /_gio/v1/blob/<blob>` | the blob API of docs/blob-api.md |
+//! | `POST /_gio/v1/heal/<time>` | finds and repairs what is lost or misplaced, and deletes what is not in use |
+//! | `POST /_gio/v1/relayout/<blob>` | gives a blob the layout of new ones |
 //!
-//! A single node only has the last.
+//! A single node only has the blob API.
 //!
 //! Every request is signed with the cluster's secret; see
 //! [`gio_format::auth`].
@@ -22,6 +24,7 @@
 #![forbid(unsafe_code)]
 
 mod blobs;
+mod heal;
 mod members;
 mod metrics;
 mod nodes;

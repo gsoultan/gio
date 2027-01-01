@@ -8,6 +8,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+gio-cluster.workspace = true
 gio-crypto.workspace = true
 gio-erasure.workspace = true
 gio-format.workspace = true

@@ -16,12 +16,14 @@ pub(crate) enum Op {
     StatBlob,
     DeleteBlob,
     Members,
+    Heal,
+    Relayout,
     /// Refused before it was known.
     Other,
 }
 
 /// What each is counted as, and among what.
-const OPS: [(&str, &str); 11] = [
+const OPS: [(&str, &str); 13] = [
     ("shard", "put"),
     ("shard", "get"),
     ("shard", "indexes"),
@@ -32,6 +34,8 @@ const OPS: [(&str, &str); 11] = [
     ("blob", "stat"),
     ("blob", "delete"),
     ("shard", "members"),
+    ("shard", "heal"),
+    ("blob", "relayout"),
     ("shard", "other"),
 ];
 const RESULTS: [&str; 3] = ["ok", "refused", "failed"];

@@ -26,6 +26,7 @@ mod list;
 mod metrics;
 mod paths;
 mod read;
+mod scratch;
 mod scrub;
 mod totals;
 mod upload;
@@ -42,6 +43,7 @@ pub use files::{FileUpload, Files, SharedFiles};
 pub use list::Listing;
 pub use metrics::Metrics;
 pub use read::Shard;
+pub use scratch::Scratch;
 pub use scrub::{Pass, Scrubber};
 pub use upload::Upload;
 

@@ -6,8 +6,9 @@ use std::task::Poll;
 /// which so needs no memory of its own for them.
 const WIDTH: usize = 8;
 
-/// Does `work` on every item, several at a time, and waits for all.
-pub(crate) async fn each<I: Iterator, F: Future<Output = ()>>(items: I, work: impl Fn(I::Item) -> F) {
+/// Does `work` on every item, eight at a time, and waits for all. None of it
+/// runs on if this is dropped.
+pub async fn each<I: Iterator, F: Future<Output = ()>>(items: I, work: impl Fn(I::Item) -> F) {
     let mut futures = items.map(work).fuse();
     let mut a = pin!(futures.next());
     let mut b = pin!(futures.next());

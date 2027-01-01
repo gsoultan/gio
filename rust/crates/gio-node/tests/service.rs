@@ -198,6 +198,7 @@ fn a_second_node_is_kept_out() {
             memory: 0,
             scrub_interval: Duration::ZERO,
             scrub_rate: 0,
+            heal_rate: 0,
             store: gio_store::Options::default(),
             log: gio_obs::log::Logger::stderr(gio_obs::log::Level::Error),
         };

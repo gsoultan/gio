@@ -91,6 +91,23 @@ impl Coder {
         }
         Ok(())
     }
+
+    /// Computes one parity shard, the `n`th from zero, or the same part of it if
+    /// every data shard has only that part.
+    ///
+    /// # Errors
+    ///
+    /// Fails, with `out` in an unknown state, if there is no such shard, if
+    /// `data` are not as many shards as the layout has, or if one is shorter
+    /// than `out`.
+    pub fn parity_shard<'a>(
+        &self,
+        n: u8,
+        data: impl Iterator<Item = &'a [u8]>,
+        out: &mut [u8],
+    ) -> Result<(), Mismatch> {
+        kernel::sum(self.row(n.into()).ok_or(Mismatch)?, data, out)
+    }
 }
 
 /// Inverts the square matrix in `work`, which is `width` wide, into `out`. Leaves

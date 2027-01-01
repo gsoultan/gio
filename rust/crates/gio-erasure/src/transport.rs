@@ -103,12 +103,22 @@ pub trait Transport {
     /// Fails if the node does.
     async fn indexes(&self, node: &Self::Node, blob: BlobId) -> Result<Indexes, Error>;
 
-    /// Deletes every shard of `blob` on the node.
+    /// Deletes shard `index` of `blob` on the node, or every shard of it there
+    /// without one. That there is none is not an error.
     ///
     /// # Errors
     ///
     /// Fails if the node does.
-    async fn delete(&self, node: &Self::Node, blob: BlobId) -> Result<(), Error>;
+    async fn delete(&self, node: &Self::Node, blob: BlobId, index: Option<u8>) -> Result<(), Error>;
+
+    /// Starts to list every shard on the node: a line for each, as
+    /// [`Entry::line`](gio_format::Entry::line) writes them, in the order of
+    /// their blobs.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the node does.
+    async fn list(&self, node: &Self::Node) -> Result<Self::Source, Error>;
 }
 
 /// A node of the cluster.

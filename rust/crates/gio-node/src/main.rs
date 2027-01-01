@@ -57,6 +57,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     );
     flags.value("scrub-interval", "24h", "how often every shard is read and checked; 0 is never");
     flags.value("scrub-rate", "128", "megabytes per second that checking may read; 0 is without limit");
+    flags.value(
+        "heal-rate",
+        "128",
+        "megabytes per second that repairing blobs may move while there are requests; 0 is without limit",
+    );
     flags.value("metrics-addr", "", "address of the Prometheus page /metrics; none if empty");
     flags.switch("no-sync", "do not flush shards to the disk; a power loss then loses data");
     flags.switch("v", "log every request");
@@ -95,6 +100,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         },
         scrub_interval: flags.duration("scrub-interval")?,
         scrub_rate: flags.get::<u64>("scrub-rate")?.saturating_mul(1_000_000),
+        heal_rate: flags.get::<u64>("heal-rate")?.saturating_mul(1_000_000),
         store: gio_store::Options { sync },
         log,
     };

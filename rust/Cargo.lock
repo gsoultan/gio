@@ -9,6 +9,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e98516e4dc46e2d16808fd7521b8285d60e70a46adb82e7d615bae5b7ee017b4"
 
 [[package]]
+name = "gio-cluster"
+version = "0.1.0"
+dependencies = [
+ "gio-erasure",
+ "gio-format",
+ "gio-obs",
+ "gio-store",
+ "gio-test",
+ "gio-types",
+ "kinetio",
+]
+
+[[package]]
 name = "gio-codec"
 version = "0.1.0"
 dependencies = [
@@ -71,6 +84,7 @@ dependencies = [
 name = "gio-node"
 version = "0.1.0"
 dependencies = [
+ "gio-cluster",
  "gio-crypto",
  "gio-erasure",
  "gio-format",
