@@ -154,8 +154,77 @@ func (e *rustEngine) Stat(ctx context.Context, id engine.BlobID) (info engine.Bl
 	return info, err
 }
 
-// NeedsRelayout says whether a new blob would be laid out differently. The
-// engine in Go reads that from the shards.
-func (e *rustEngine) NeedsRelayout(ctx context.Context, id engine.BlobID) (bool, error) {
-	return e.n.Engine.NeedsRelayout(ctx, id)
+// Relayout gives a blob the layout of new ones, if it has another.
+func (e *rustEngine) Relayout(ctx context.Context, id engine.BlobID) (to engine.BlobID, moved bool, err error) {
+	err = e.run(ctx, true, func(eng engine.Engine) error {
+		if eng == e.n.Engine {
+			to, moved, err = e.n.Engine.Relayout(ctx, id)
+		} else {
+			to, moved, err = e.blob.Relayout(ctx, id)
+		}
+		return err
+	})
+	return to, moved, err
+}
+
+// heal has gio-node run a pass of the healer over what the metadata refers to
+// now. It fails with errNeedsTLS if the healer in Go has to do it.
+func (e *rustEngine) heal(ctx context.Context, rep *HealReport) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	failed := map[engine.BlobID]error{}
+	var last remote.HealReport
+	err := e.run(ctx, true, func(eng engine.Engine) error {
+		if eng == e.n.Engine {
+			return errNeedsTLS
+		}
+		members := e.sent.Load()
+		clear(failed)
+		return e.blob.Heal(ctx, rep.Started.Add(-e.n.opts.GCGrace), e.n.store.ForEachBlob, func(now remote.HealReport) {
+			last = now
+			if !e.n.IsLeader() || int64(e.n.Members().Epoch)+1 != members {
+				// Shards belong elsewhere now, or this is the new leader's job.
+				e.n.TriggerHeal()
+				cancel()
+			}
+		}, func(id engine.BlobID, err error) { failed[id] = err })
+	})
+	if errors.Is(err, errNeedsTLS) {
+		return err
+	}
+	rep.Blobs, rep.Copied, rep.Rebuilt, rep.Removed = last.Blobs, last.Copied, last.Rebuilt, last.Removed
+	rep.GCDeleted = last.Collected
+	if err == nil && len(failed) > 0 {
+		// Those that were deleted meanwhile are not missed.
+		err = e.n.store.ForEachBlob(func(id engine.BlobID) error {
+			switch why := failed[id]; {
+			case why == nil:
+				return nil
+			case errors.Is(why, engine.ErrNotFound):
+				rep.Missing++
+				e.n.log.Error("blob has no shards on any node", "blob", id)
+			default:
+				rep.Failed++
+				e.n.log.Warn("heal blob", "blob", id, "err", why)
+			}
+			delete(failed, id)
+			return nil
+		})
+	}
+	if err != nil {
+		if ctx.Err() == nil {
+			rep.Failed++
+			e.n.log.Warn("heal pass", "err", err)
+		}
+		return err
+	}
+	down, blobs := map[string]bool{}, map[string]int{}
+	for _, node := range last.Nodes {
+		if blobs[node.ID] = node.Blobs; node.Down {
+			down[node.ID] = true
+			rep.NodesDown = append(rep.NodesDown, node.ID)
+		}
+	}
+	e.n.finishDraining(ctx, rep, down, blobs)
+	return nil
 }

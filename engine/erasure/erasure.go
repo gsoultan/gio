@@ -105,18 +105,31 @@ func (e *Engine) Layout(n int, small bool) (k, m int) {
 	return total - m, m
 }
 
-// NeedsRelayout says whether blob id was stored with another layout than
-// a new blob of its size would get now, after the data and parity counts
-// or the number of nodes changed. Rewriting it as a new blob applies the
-// current layout; reads work either way, since each blob's footer records
-// its own.
-func (e *Engine) NeedsRelayout(ctx context.Context, id engine.BlobID) (bool, error) {
+// Relayout stores a blob once more, under a new id, if its layout is not the
+// one that a new blob of its size gets now, after the data and parity counts
+// or the number of nodes changed. It says whether it was. Reads work either
+// way, since each blob's footer records its own layout.
+func (e *Engine) Relayout(ctx context.Context, id engine.BlobID) (to engine.BlobID, moved bool, err error) {
 	f, _, err := e.plan(ctx, id)
 	if err != nil {
-		return false, err
+		return to, false, err
 	}
 	k, m := e.Layout(len(e.P.Active()), f.Size <= e.smallSize())
-	return f.Data != k || f.Parity != m, nil
+	if f.Data == k && f.Parity == m {
+		return to, false, nil
+	}
+	rc, err := e.Get(ctx, id, 0, -1)
+	if err != nil {
+		return to, false, err
+	}
+	defer rc.Close()
+	to = engine.NewBlobID()
+	info, err := e.Put(ctx, to, rc)
+	if err == nil && (info.Size != f.Size || info.MD5 != f.MD5) {
+		e.Delete(context.WithoutCancel(ctx), to)
+		err = errors.New("erasure: the copy does not match the original")
+	}
+	return to, err == nil, err
 }
 
 // Quorum returns how many shards a write must land: a majority of the

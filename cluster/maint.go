@@ -2,6 +2,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -79,8 +80,8 @@ type blobState struct {
 // HealPass checks every referenced blob against placement, repairs and
 // moves shards, deletes unreferenced shards older than the grace period,
 // and finishes removing drained nodes. It runs on the leader.
-func (n *Node) HealPass(ctx context.Context) HealReport {
-	rep := HealReport{Started: time.Now()}
+func (n *Node) HealPass(ctx context.Context) (rep HealReport) {
+	rep.Started = time.Now()
 	defer func() {
 		rep.Duration = time.Since(rep.Started)
 		n.metrics.healPasses.Add(1)
@@ -90,9 +91,20 @@ func (n *Node) HealPass(ctx context.Context) HealReport {
 		n.metrics.healFailed.Add(int64(rep.Failed))
 		n.metrics.gcDeleted.Add(int64(rep.GCDeleted))
 	}()
+	// A new leader may not have applied all it has of the log yet, and would
+	// take blobs for garbage that only the rest of it refers to.
+	if err := n.raft.Barrier(time.Minute).Error(); err != nil {
+		n.log.Warn("heal: waiting for the metadata", "err", err)
+		rep.Failed++
+		return rep
+	}
+	if rust, ok := n.Blobs.(*rustEngine); ok {
+		if err := rust.heal(ctx, &rep); !errors.Is(err, errNeedsTLS) {
+			return rep
+		}
+	}
 	nodes := n.All()
 	down := map[string]bool{}
-	perNode := map[string]int{}
 	blobs := map[engine.BlobID]*blobState{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -124,7 +136,6 @@ func (n *Node) HealPass(ctx context.Context) HealReport {
 					if e.Modified.After(b.newest) {
 						b.newest = e.Modified
 					}
-					perNode[node]++
 				}
 			}
 		}(node)
@@ -204,38 +215,42 @@ func (n *Node) HealPass(ctx context.Context) HealReport {
 		}
 	}
 
-	// Finish removing drained nodes.
-	m := n.Members()
-	for _, id := range m.ids(StateDraining) {
-		empty := false
-		if down[id] {
-			empty = rep.Failed == 0 && rep.Missing == 0
-		} else {
-			empty = true
-			for bid, b := range blobs {
-				if !referenced[bid] {
-					continue
+	perNode := map[string]int{}
+	for id, b := range blobs {
+		if referenced[id] {
+			for _, holders := range b.loc {
+				for _, node := range holders {
+					perNode[node]++
 				}
-				for _, ns := range b.loc {
-					for _, node := range ns {
-						if node == id {
-							empty = false
-						}
-					}
-				}
-			}
-			// Shards just moved off it are gone after the heal; recheck
-			// with a fresh listing next pass if anything was there.
-			if !empty && perNode[id] > 0 {
-				n.TriggerHeal()
 			}
 		}
-		if empty && ctx.Err() == nil {
+	}
+	n.finishDraining(ctx, &rep, down, perNode)
+	return rep
+}
+
+// finishDraining removes the draining nodes that nothing depends on any more.
+// used has how much of what is in use was found on each node before the pass.
+func (n *Node) finishDraining(ctx context.Context, rep *HealReport, down map[string]bool, used map[string]int) {
+	m := n.Members()
+	for _, id := range m.ids(StateDraining) {
+		switch {
+		case ctx.Err() != nil:
+			return
+		case down[id] && (rep.Failed > 0 || rep.Missing > 0):
+		case !down[id] && used[id] > 0:
+			// What was just moved off it is gone now; the next pass has a
+			// fresh listing.
+			if rep.Copied+rep.Rebuilt+rep.Removed > 0 {
+				n.TriggerHeal()
+			} else {
+				time.AfterFunc(time.Minute, n.TriggerHeal)
+			}
+		default:
 			rep.Drained = append(rep.Drained, id)
 			n.finishRemoval(id)
 		}
 	}
-	return rep
 }
 
 // needsHeal decides from the listing alone whether a blob's shards are
